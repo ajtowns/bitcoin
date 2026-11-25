@@ -46,6 +46,13 @@ struct AssumeutxoData {
     //! The hash of the base block for this snapshot. Used to refer to assumeutxo data
     //! prior to having a loaded blockindex.
     uint256 blockhash;
+
+    //! The commitment to the base block's header chain, from genesis up to and
+    //! including the base block, as a node computes it from the block index. A
+    //! node that holds the chain logs the value it computes, which is where
+    //! these come from; it is zero where that has not been done for a chain yet,
+    //! which the same log reports.
+    uint256 hash_headers;
 };
 
 /**

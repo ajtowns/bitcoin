@@ -232,6 +232,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   node/context.cpp
   node/database_args.cpp
   node/eviction.cpp
+  node/headers_commitment.cpp
   node/interface_ui.cpp
   node/indexes.cpp
   node/interfaces.cpp
