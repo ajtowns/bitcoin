@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 /**
@@ -278,6 +279,11 @@ template <typename Stream, BasicByte B>           void Unserialize(Stream& s, st
 
 template <typename Stream> void Serialize(Stream& s, bool a)    { uint8_t f = a; ser_writedata8(s, f); }
 template <typename Stream> void Unserialize(Stream& s, bool& a) { uint8_t f = ser_readdata8(s); a = f; }
+
+// A value carrying nothing of its own: nothing to write, and any position in the
+// stream is a fine place to read one from.
+template <typename Stream> void Serialize(Stream&, std::monostate) {}
+template <typename Stream> void Unserialize(Stream&, std::monostate&) {}
 // clang-format on
 
 
