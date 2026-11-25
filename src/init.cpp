@@ -58,6 +58,7 @@
 #include <node/chainstate.h>
 #include <node/chainstatemanager_args.h>
 #include <node/context.h>
+#include <node/headers_commitment.h>
 #include <node/indexes.h>
 #include <node/interface_ui.h>
 #include <node/kernel_notifications.h>
@@ -2155,6 +2156,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             }
             return;
         }
+
+        // Report any assumeutxo header commitment that disagrees with the chain
+        // we hold, so a node with the chain checks the committed values rather
+        // than taking them on trust, and so they can be generated.
+        WITH_LOCK(::cs_main, node::CheckHeadersCommitments(chainman.ActiveChain(), chainman.m_blockman, chainman.GetParams()));
 
         // Start indexes initial sync
         if (!StartIndexBackgroundSync(node)) {
