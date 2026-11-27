@@ -9,11 +9,15 @@
 #include <kernel/chainparams.h>
 #include <node/blockstorage.h>
 #include <serialize.h>
+#include <span.h>
+#include <streams.h>
 #include <util/log.h>
 
 #include <algorithm>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace node {
@@ -54,6 +58,17 @@ uint256 ChunkHash(std::span<const unsigned char> chunk)
 
 HeadersCommitmentBuilder::HeadersCommitmentBuilder() : m_range{NODE_TAG_HASHER} {}
 
+HeadersCommitmentBuilder::HeadersCommitmentBuilder(ChunkSink sink) : m_range{NODE_TAG_HASHER}, m_sink{std::move(sink)} {}
+
+void HeadersCommitmentBuilder::CloseChunk()
+{
+    m_range.AddNode(ChunkHash(m_chunk), m_chunk_tx_count);
+    m_sink(m_chunk);
+    m_chunk.clear();
+    m_chunk_tx_count = 0;
+    m_records = 0;
+}
+
 void HeadersCommitmentBuilder::Append(const CBlockIndex& index)
 {
     if (m_records == 0) {
@@ -71,12 +86,7 @@ void HeadersCommitmentBuilder::Append(const CBlockIndex& index)
     AppendBytes(m_chunk, MakeUCharSpan(record));
     m_chunk_tx_count += index.nTx;
 
-    if (++m_records == COMMITMENT_CHUNK_RECORDS) {
-        m_range.AddNode(ChunkHash(m_chunk), m_chunk_tx_count);
-        m_chunk.clear();
-        m_chunk_tx_count = 0;
-        m_records = 0;
-    }
+    if (++m_records == COMMITMENT_CHUNK_RECORDS) CloseChunk();
 }
 
 void HeadersCommitmentBuilder::AddChunk(const Chunk& chunk)
@@ -94,6 +104,14 @@ Chunk HeadersCommitmentBuilder::Root() const
     return Chunk{root.hash, root.sum};
 }
 
+Chunk HeadersCommitmentBuilder::Finish()
+{
+    // Nothing pending means the last record filled a chunk, which is on the
+    // range already.
+    if (m_records != 0) CloseChunk();
+    return Root();
+}
+
 Chunk FoldChunks(std::span<const Chunk> chunks)
 {
     HeadersCommitmentBuilder builder;
@@ -106,6 +124,18 @@ Chunk HeadersCommitment(const BlockManager& blockman, const CBlockIndex& base)
     HeadersCommitmentBuilder builder;
     for (const CBlockIndex* index : ChainTo(base)) builder.Append(*index);
     return builder.Root();
+}
+
+Chunk WriteHeaders(AutoFile& file, const CBlockIndex& base)
+{
+    // The file is written by the same walk that hashes it, so a chunk goes to
+    // disk as the bytes the commitment was taken over and the two cannot drift
+    // apart.
+    HeadersCommitmentBuilder builder{[&file](std::span<const unsigned char> chunk) {
+        file.write(std::as_bytes(chunk));
+    }};
+    for (const CBlockIndex* index : ChainTo(base)) builder.Append(*index);
+    return builder.Finish();
 }
 
 void CheckHeadersCommitments(const CChain& chain, const BlockManager& blockman, const CChainParams& params)

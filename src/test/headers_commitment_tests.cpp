@@ -11,10 +11,12 @@
 #include <streams.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
+#include <util/fs.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -80,6 +82,9 @@ uint256 LeadingHash(const CBlockIndex* first)
 {
     return first->pprev != nullptr ? first->pprev->GetBlockHash() : uint256{};
 }
+
+/** A record's bytes: 48 of header without hashPrevBlock, and a two-byte count. */
+constexpr size_t RECORD_BYTES{50};
 
 /** Records to fill chunks with, without a chain behind them, and what each of
  *  them hashes to, which the hash in front of a chunk comes from. */
@@ -276,6 +281,70 @@ BOOST_FIXTURE_TEST_CASE(headers_commitment_of_a_chain, TestChain100Setup)
         node::Chunk{node::ChunkHash(ChunkBytes(LeadingHash(without_genesis.front()), without_genesis)),
                     ChunkTxCount(without_genesis)}};
     BOOST_CHECK(builder.Root().hash != node::FoldChunks(other).hash);
+}
+
+/** The file holds exactly the chunks the commitment folds, in order, opening on
+ *  a zero hash. Read back here rather than by the code that wrote it, cut on the
+ *  record count and folded, it has to reach the same root: that is what makes a
+ *  header file checkable against the chainparams entry by anyone holding it. */
+BOOST_AUTO_TEST_CASE(headers_file_of_a_chain)
+{
+    LOCK(::cs_main);
+    // Two full chunks and a short one, so the boundary and the end are both in
+    // the file.
+    const size_t records{2 * node::COMMITMENT_CHUNK_RECORDS + 7};
+    const SyntheticRecords made{MakeRecords(records)};
+    std::vector<const CBlockIndex*> chain;
+    chain.reserve(records);
+    for (const auto& index : made.records) chain.push_back(index.get());
+
+    const fs::path path{fs::temp_directory_path() / "headers_commitment_tests.dat"};
+    node::Chunk commitment{};
+    {
+        AutoFile file{fsbridge::fopen(path, "wb")};
+        BOOST_REQUIRE(!file.IsNull());
+        commitment = node::WriteHeaders(file, *chain.back());
+        BOOST_REQUIRE_EQUAL(file.fclose(), 0);
+    }
+
+    std::vector<std::byte> bytes(static_cast<size_t>(fs::file_size(path)));
+    {
+        AutoFile file{fsbridge::fopen(path, "rb")};
+        BOOST_REQUIRE(!file.IsNull());
+        file.read(bytes);
+        BOOST_REQUIRE_EQUAL(file.fclose(), 0);
+    }
+    fs::remove(path);
+
+    std::vector<node::Chunk> chunks;
+    size_t pos{0};
+    size_t at{0};
+    while (at < records) {
+        const size_t in_chunk{std::min(records - at, node::COMMITMENT_CHUNK_RECORDS)};
+        const size_t start{pos};
+        if (chunks.empty()) {
+            // Genesis opens the chain, so its chunk leads with a zero hash.
+            for (size_t i{0}; i < 32; ++i) BOOST_CHECK_EQUAL(std::to_integer<unsigned char>(bytes[i]), 0);
+        }
+        pos += 32; // the first record's previous block hash
+        for (size_t i{0}; i < in_chunk; ++i) {
+            pos += RECORD_BYTES;
+        }
+
+        const std::span<const CBlockIndex*> in_this_chunk{chain.data() + at, in_chunk};
+        const std::vector<unsigned char> expected{ChunkBytes(LeadingHash(in_this_chunk.front()), in_this_chunk)};
+        const std::span<const unsigned char> found{MakeUCharSpan(std::span{bytes}.subspan(start, pos - start))};
+        BOOST_REQUIRE_EQUAL(expected.size(), found.size());
+        BOOST_CHECK_EQUAL_COLLECTIONS(expected.begin(), expected.end(), found.begin(), found.end());
+        chunks.push_back(node::Chunk{node::ChunkHash(found), ChunkTxCount(in_this_chunk)});
+        at += in_chunk;
+    }
+    BOOST_CHECK_EQUAL(pos, bytes.size());
+    BOOST_CHECK_EQUAL(chunks.size(), 3u);
+
+    const node::Chunk folded{node::FoldChunks(chunks)};
+    BOOST_CHECK_EQUAL(folded.hash.GetHex(), commitment.hash.GetHex());
+    BOOST_CHECK_EQUAL(folded.tx_count, commitment.tx_count);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

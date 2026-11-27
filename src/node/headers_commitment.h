@@ -6,12 +6,14 @@
 #define BITCOIN_NODE_HEADERS_COMMITMENT_H
 
 #include <kernel/cs_main.h>
+#include <streams.h>
 #include <sync.h>
 #include <uint256.h>
 #include <util/mmr.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -53,11 +55,18 @@ Chunk HeadersCommitment(const BlockManager& blockman, const CBlockIndex& base)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** Adds records as they arrive, so one walk over a chain can take a root at
- *  every point the caller cares about rather than walking again for each. */
+ *  every point the caller cares about rather than walking again for each, or
+ *  write the chain's records out as it goes. */
 class HeadersCommitmentBuilder
 {
 public:
+    /** A closed chunk's bytes, framed the way a header file holds them: the
+     *  bytes this builder hashed, so a file written from them is the stream the
+     *  commitment is taken over and nothing else. */
+    using ChunkSink = std::function<void(std::span<const unsigned char> chunk)>;
+
     HeadersCommitmentBuilder();
+    explicit HeadersCommitmentBuilder(ChunkSink sink);
 
     /** Add one block's record: version, merkle root, time, bits, nonce, then the
      *  number of transactions as a CompactSize. The previous block hash is the
@@ -72,14 +81,30 @@ public:
     /** The commitment to everything added so far. */
     Chunk Root() const;
 
+    /** Close the chunk in progress, handing it to the sink, and return the
+     *  commitment to everything added: the walk is over, so the chunk holding
+     *  the last records goes out too. */
+    Chunk Finish();
+
 private:
+    /** Hash the chunk in progress onto the range and hand it to the sink. */
+    void CloseChunk();
+
     util::MMR<uint64_t> m_range;
+    ChunkSink m_sink{[](std::span<const unsigned char>) {}};
     /** The chunk being filled: the first record's previous block hash, then the
      *  records, and the transactions in them so far. */
     std::vector<unsigned char> m_chunk;
     uint64_t m_chunk_tx_count{0};
     size_t m_records{0};
 };
+
+/** Write the records for genesis..base to `file`, in the chunks their
+ *  commitment is taken over, and return that commitment: the file holds what
+ *  `hash_headers` is a hash of, so a reader that folds its chunks can compare
+ *  the result against the chainparams entry. The last chunk holds fewer records
+ *  than COMMITMENT_CHUNK_RECORDS unless the count divides. */
+Chunk WriteHeaders(AutoFile& file, const CBlockIndex& base) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** Warn for every assumeutxo chainparams entry the chain has a base block for
  *  and whose committed header hash, or transaction count, does not match. One
