@@ -34,6 +34,7 @@
 #include <node/block_template_manager.h>
 #include <node/blockstorage.h>
 #include <node/context.h>
+#include <node/headers_commitment.h>
 #include <node/indexes.h>
 #include <node/warnings.h>
 #include <policy/feerate.h>
@@ -3094,10 +3095,11 @@ static RPCMethod dumptxoutset()
     return RPCMethod{
         "dumptxoutset",
         "Write the serialized UTXO set to a file. This can be used in loadtxoutset afterwards if this snapshot height is supported in the chainparams as well.\n"
+        "It can also write the chain's header records, from genesis to the block the snapshot is based on, to a file of their own: the header file is checked against the same chainparams entry the UTXO set is, and can be generated on a node that holds the header chain but not the blocks.\n"
         "This creates a temporary UTXO database when rolling back, keeping the main chain intact. Should the node experience an unclean shutdown the temporary database may need to be removed from the datadir manually.\n"
         "For deep rollbacks, make sure to use no RPC timeout (bitcoin-cli -rpcclienttimeout=0) as it may take several minutes.",
         {
-            {"path", RPCArg::Type::STR, RPCArg::Optional::NO, "Path to the output file. If relative, will be prefixed by datadir."},
+            {"path", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Path to the output file for the UTXO set. If relative, will be prefixed by datadir. Omit it with \"headers_only\"."},
             {"type", RPCArg::Type::STR, RPCArg::Default(""), "The type of snapshot to create. Can be \"latest\" to create a snapshot of the current UTXO set or \"rollback\" to temporarily roll back the state of the node to a historical block before creating the snapshot of a historical UTXO set. This parameter can be omitted if a separate \"rollback\" named parameter is specified indicating the height or hash of a specific historical block. If \"rollback\" is specified and separate \"rollback\" named parameter is not specified, this will roll back to the latest valid snapshot block that can currently be loaded with loadtxoutset."},
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
                 {
@@ -3105,17 +3107,21 @@ static RPCMethod dumptxoutset()
                         "Height or hash of the block to roll back to before creating the snapshot. Note: The further this number is from the tip, the longer this process will take. Consider setting a higher -rpcclienttimeout value in this case.",
                     RPCArgOptions{.skip_type_check = true, .type_str = {"", "string or numeric"}}},
                     {"in_memory", RPCArg::Type::BOOL, RPCArg::Default{false}, "If true, the temporary UTXO-set database used during rollback is kept entirely in memory. This can significantly speed up the process but requires sufficient free RAM (over 10 GB on mainnet)."},
+                    {"headers_path", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Path to a file to write the header records to as well: the chain's headers from genesis to the block the snapshot is based on, in the chunks their commitment is taken over, so that the file folds to the hash_headers of the chainparams entry for that height. If relative, will be prefixed by datadir."},
+                    {"headers_only", RPCArg::Type::BOOL, RPCArg::Default{false}, "Write the header file and no UTXO set. Requires headers_path, and path must be omitted."},
                 },
             },
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
                 {
-                    {RPCResult::Type::NUM, "coins_written", "the number of coins written in the snapshot"},
+                    {RPCResult::Type::NUM, "coins_written", /*optional=*/true, "the number of coins written in the snapshot"},
                     {RPCResult::Type::STR_HEX, "base_hash", "the hash of the base of the snapshot"},
                     {RPCResult::Type::NUM, "base_height", "the height of the base of the snapshot"},
-                    {RPCResult::Type::STR, "path", "the absolute path that the snapshot was written to"},
-                    {RPCResult::Type::STR_HEX, "txoutset_hash", "the hash of the UTXO set contents"},
+                    {RPCResult::Type::STR, "path", /*optional=*/true, "the absolute path that the snapshot was written to"},
+                    {RPCResult::Type::STR_HEX, "txoutset_hash", /*optional=*/true, "the hash of the UTXO set contents"},
+                    {RPCResult::Type::STR, "headers_path", /*optional=*/true, "the absolute path that the header records were written to"},
+                    {RPCResult::Type::STR_HEX, "headers_hash", /*optional=*/true, "the commitment the header records fold to, which the chainparams entry for that height holds as hash_headers"},
                     {RPCResult::Type::NUM, "nchaintx", "the number of transactions in the chain up to and including the base block"},
                 }
         },
@@ -3123,7 +3129,9 @@ static RPCMethod dumptxoutset()
             HelpExampleCli("-rpcclienttimeout=0 dumptxoutset", "utxo.dat latest") +
             HelpExampleCli("-rpcclienttimeout=0 dumptxoutset", "utxo.dat rollback") +
             HelpExampleCli("-rpcclienttimeout=0 -named dumptxoutset", R"(utxo.dat rollback=853456)") +
-            HelpExampleCli("-rpcclienttimeout=0 -named dumptxoutset", R"(utxo.dat rollback=853456 in_memory=true)")
+            HelpExampleCli("-rpcclienttimeout=0 -named dumptxoutset", R"(utxo.dat rollback=853456 in_memory=true)") +
+            HelpExampleCli("-rpcclienttimeout=0 -named dumptxoutset", R"(path=utxo.dat rollback=853456 headers_path=headers.dat)") +
+            HelpExampleCli("-rpcclienttimeout=0 -named dumptxoutset", R"(headers_path=headers.dat headers_only=true rollback=853456)")
         },
         [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -3149,58 +3157,120 @@ static RPCMethod dumptxoutset()
     }
 
     const ArgsManager& args{EnsureAnyArgsman(request.context)};
-    const fs::path path = fsbridge::AbsPathJoin(args.GetDataDirNet(), fs::u8path(self.Arg<std::string_view>("path")));
-    const auto path_info{fs::status(path)};
-    // Write to a temporary path and then move into `path` on completion
-    // to avoid confusion due to an interruption. If a named pipe passed, write directly to it.
-    const fs::path temppath = fs::is_fifo(path_info) ? path : path + ".incomplete";
+    const auto output_path = [&](std::string_view arg) {
+        return fsbridge::AbsPathJoin(args.GetDataDirNet(), fs::u8path(arg));
+    };
 
-    if (fs::exists(path_info) && !fs::is_fifo(path_info)) {
-        throw JSONRPCError(
-            RPC_INVALID_PARAMETER,
-            path.utf8string() + " already exists. If you are sure this is what you want, "
-            "move it out of the way first");
+    const bool headers_only{options.exists("headers_only") ? options["headers_only"].get_bool() : false};
+    std::optional<fs::path> headers_path;
+    if (options.exists("headers_path")) headers_path = output_path(options["headers_path"].get_str());
+    const std::optional<std::string_view> utxo_arg{self.MaybeArg<std::string_view>("path")};
+    if (headers_only && !headers_path) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "headers_only requires headers_path");
+    }
+    if (headers_only && utxo_arg) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "headers_only writes no UTXO set: omit path");
+    }
+    if (!headers_only && !utxo_arg && !headers_path) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "nothing to write: give path, headers_path, or both");
     }
 
-    FILE* file{fsbridge::fopen(temppath, "wb")};
-    AutoFile afile{file};
-    if (afile.IsNull()) {
-        throw JSONRPCError(
-            RPC_INVALID_PARAMETER,
-            "Couldn't open file " + temppath.utf8string() + " for writing.");
-    }
-
-    UniValue result;
-    Chainstate& chainstate{node.chainman->ActiveChainstate()};
-    if (target_index == tip) {
-        // Dump the txoutset of the current tip
-        result = CreateUTXOSnapshot(node, chainstate, std::move(afile), path, temppath);
-    } else {
-        // Check pruning constraints before attempting rollback and prevent
-        // pruning of the necessary blocks with a temporary prune lock
-        std::optional<TemporaryPruneLock> temp_prune_lock;
-        if (node.chainman->m_blockman.IsPruneMode()) {
-            LOCK(node.chainman->GetMutex());
-            const CBlockIndex* current_tip{node.chainman->ActiveChain().Tip()};
-            const CBlockIndex& first_block{node.chainman->m_blockman.GetFirstBlock(*current_tip, /*status_mask=*/BLOCK_HAVE_MASK)};
-            if (first_block.nHeight > target_index->nHeight) {
-                throw JSONRPCError(RPC_MISC_ERROR, "Could not roll back to requested height since necessary block data is already pruned.");
-            }
-            temp_prune_lock.emplace(node.chainman->m_blockman, target_index->nHeight);
+    // The header records go out first: they are one walk over the block index
+    // and need no block data, so a bad request or a bad path fails before a
+    // rollback or a read of the UTXO set is spent on it.
+    std::optional<node::Chunk> headers_commitment;
+    if (headers_path) {
+        // Write to a temporary path and then move into `headers_path` on
+        // completion, as the UTXO set is written, to avoid confusion due to an
+        // interruption.
+        const fs::path temp{*headers_path + ".incomplete"};
+        if (fs::exists(*headers_path)) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                headers_path->utf8string() + " already exists. If you are sure this is what you want, "
+                "move it out of the way first");
         }
 
-        const bool in_memory{options.exists("in_memory") ? options["in_memory"].get_bool() : false};
-        result = CreateRolledBackUTXOSnapshot(node,
-                                              chainstate,
-                                              target_index,
-                                              std::move(afile),
-                                              path,
-                                              temppath,
-                                              in_memory);
+        AutoFile headers_file{fsbridge::fopen(temp, "wb")};
+        if (headers_file.IsNull()) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                "Couldn't open file " + temp.utf8string() + " for writing.");
+        }
+        headers_commitment = WITH_LOCK(::cs_main, return node::WriteHeaders(headers_file, *target_index));
+        if (headers_file.fclose() != 0) {
+            throw JSONRPCError(
+                RPC_MISC_ERROR,
+                "Couldn't close file " + temp.utf8string());
+        }
+        fs::rename(temp, *headers_path);
     }
 
-    if (!fs::is_fifo(path_info)) {
-        fs::rename(temppath, path);
+    UniValue result{UniValue::VOBJ};
+    if (headers_only) {
+        // Nothing was read from the UTXO set, so the target's own values are
+        // what there is to report.
+        result.pushKV("base_hash", WITH_LOCK(::cs_main, return target_index->GetBlockHash().ToString()));
+        result.pushKV("base_height", target_index->nHeight);
+        result.pushKV("nchaintx", WITH_LOCK(::cs_main, return target_index->m_chain_tx_count));
+    } else {
+        const fs::path path{output_path(*utxo_arg)};
+        const auto path_info{fs::status(path)};
+        // Write to a temporary path and then move into `path` on completion
+        // to avoid confusion due to an interruption. If a named pipe passed, write directly to it.
+        const fs::path temppath = fs::is_fifo(path_info) ? path : path + ".incomplete";
+
+        if (fs::exists(path_info) && !fs::is_fifo(path_info)) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                path.utf8string() + " already exists. If you are sure this is what you want, "
+                "move it out of the way first");
+        }
+
+        FILE* file{fsbridge::fopen(temppath, "wb")};
+        AutoFile afile{file};
+        if (afile.IsNull()) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                "Couldn't open file " + temppath.utf8string() + " for writing.");
+        }
+
+        Chainstate& chainstate{node.chainman->ActiveChainstate()};
+        if (target_index == tip) {
+            // Dump the txoutset of the current tip
+            result = CreateUTXOSnapshot(node, chainstate, std::move(afile), path, temppath);
+        } else {
+            // Check pruning constraints before attempting rollback and prevent
+            // pruning of the necessary blocks with a temporary prune lock
+            std::optional<TemporaryPruneLock> temp_prune_lock;
+            if (node.chainman->m_blockman.IsPruneMode()) {
+                LOCK(node.chainman->GetMutex());
+                const CBlockIndex* current_tip{node.chainman->ActiveChain().Tip()};
+                const CBlockIndex& first_block{node.chainman->m_blockman.GetFirstBlock(*current_tip, /*status_mask=*/BLOCK_HAVE_MASK)};
+                if (first_block.nHeight > target_index->nHeight) {
+                    throw JSONRPCError(RPC_MISC_ERROR, "Could not roll back to requested height since necessary block data is already pruned.");
+                }
+                temp_prune_lock.emplace(node.chainman->m_blockman, target_index->nHeight);
+            }
+
+            const bool in_memory{options.exists("in_memory") ? options["in_memory"].get_bool() : false};
+            result = CreateRolledBackUTXOSnapshot(node,
+                                                  chainstate,
+                                                  target_index,
+                                                  std::move(afile),
+                                                  path,
+                                                  temppath,
+                                                  in_memory);
+        }
+
+        if (!fs::is_fifo(path_info)) {
+            fs::rename(temppath, path);
+        }
+    }
+
+    if (headers_commitment) {
+        result.pushKV("headers_path", headers_path->utf8string());
+        result.pushKV("headers_hash", headers_commitment->hash.ToString());
     }
 
     return result;

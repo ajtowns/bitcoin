@@ -508,6 +508,26 @@ class AssumeutxoTest(BitcoinTestFramework):
         dump_output5 = n0.dumptxoutset('utxos5.dat', rollback=prev_snap_hash)
         assert_equal(sha256sum_file(dump_output4['path']), sha256sum_file(dump_output5['path']))
 
+        self.log.info("Check that the header records of a snapshot base can be dumped without the UTXO set")
+        headers_output = n0.dumptxoutset(headers_path='headers.dat', headers_only=True, rollback=SNAPSHOT_BASE_HEIGHT)
+        assert_equal(headers_output['base_height'], SNAPSHOT_BASE_HEIGHT)
+        # Writing the file has to reach the commitment the chainparams entry for
+        # that height carries, which is what a node loading the two together
+        # checks: genesis..299 is one chunk, so this is the chunk's own hash.
+        assert_equal(
+            headers_output['headers_hash'],
+            "87d2f5243c1aa3a7fa74b077492dfbb2ecb95d6cc2fb0ba317ba23f9acc2553a")
+        headers_file = n0.chain_path / 'headers.dat'
+        assert headers_file.is_file()
+        with open(headers_file, 'rb') as f:
+            headers_bytes = f.read()
+        # 300 records of 50 bytes, with the 32-byte null prevhash of genesis
+        assert_equal(len(headers_bytes), 32 + 300 * 50)
+        assert_equal(headers_bytes[:32], bytes(32))
+        # Nothing was read from the UTXO set, so none of its fields are reported.
+        assert 'path' not in headers_output
+        assert 'coins_written' not in headers_output
+
         # Ensure n0 is back at the tip
         assert_equal(n0.getblockchaininfo()["blocks"], FINAL_HEIGHT)
 

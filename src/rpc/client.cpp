@@ -258,6 +258,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "dumptxoutset", 2, "options" },
     { "dumptxoutset", 2, "rollback", ParamFormat::JSON_OR_STRING },
     { "dumptxoutset", 2, "in_memory" },
+    { "dumptxoutset", 2, "headers_path", ParamFormat::STRING },
+    { "dumptxoutset", 2, "headers_only" },
     { "lockunspent", 0, "unlock" },
     { "lockunspent", 1, "transactions" },
     { "lockunspent", 2, "persistent" },
