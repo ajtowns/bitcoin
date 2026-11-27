@@ -12,6 +12,7 @@ The assumeutxo value generated and used here is committed to in
 import contextlib
 
 from dataclasses import dataclass
+from pathlib import Path
 from test_framework.blocktools import (
         create_block,
 )
@@ -31,6 +32,7 @@ from test_framework.p2p import (
     P2PInterface,
 )
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import (
     assert_approx,
     assert_equal,
@@ -495,6 +497,15 @@ class AssumeutxoTest(BitcoinTestFramework):
         check_dump_output(dump_output3)
         assert_equal(sha256sum_file(dump_output['path']), sha256sum_file(dump_output3['path']))
 
+        # The header chain up to the same height, for the load tested at the end.
+        # Taken here, while the chain is still the one the entry commits to: a
+        # later test reorgs the chain, and a dump taken after that is a file for
+        # a different chain, which no entry covers.
+        headers_out = n0.dumptxoutset(headers_path='auheaders.dat', headers_only=True, rollback=SNAPSHOT_BASE_HEIGHT)
+        headers_file = Path(headers_out['headers_path'])
+        headers_base = n0.getblockhash(SNAPSHOT_BASE_HEIGHT)
+        assert_equal(headers_out['headers_hash'], '87d2f5243c1aa3a7fa74b077492dfbb2ecb95d6cc2fb0ba317ba23f9acc2553a')
+
         # Specified height that is not a snapshot height
         prev_snap_height = SNAPSHOT_BASE_HEIGHT - 1
         dump_output4 = n0.dumptxoutset(path='utxos4.dat', rollback=prev_snap_height)
@@ -831,6 +842,86 @@ class AssumeutxoTest(BitcoinTestFramework):
         self.test_sync_from_assumeutxo_node(snapshot=dump_output)
 
         self.test_sync_to_most_work_chain_after_background_validation()
+
+        self.test_load_headers_file(n0, headers_file, headers_base)
+
+    def test_load_headers_file(self, miner, headers_file, headers_base):
+        """-assumeutxo -auheaders puts a header chain from a file into a node
+        that has none, once the file has been checked against the assumeutxo
+        commitment in chainparams; the node then stops and the restart runs on
+        what was loaded. Only the header half of the load is implemented, so
+        -autxout is refused."""
+        self.log.info("Testing loading a header chain file at startup")
+
+        loaded = self.nodes[3]
+        self.stop_node(3)
+        self.cleanup_folder(loaded.chain_path)
+        # A node with an empty chain directory, so what it has afterwards is what
+        # the load put there.
+
+        # The options are all or nothing, and saying so does not read any file.
+        loaded.assert_start_raises_init_error(
+            extra_args=[f"-auheaders={headers_file}"],
+            expected_msg="Error: -auheaders and -autxout only mean something with -assumeutxo.",
+            match=ErrorMatch.FULL_TEXT)
+        loaded.assert_start_raises_init_error(
+            extra_args=["-assumeutxo"],
+            expected_msg="Error: -assumeutxo needs -auheaders.",
+            match=ErrorMatch.FULL_TEXT)
+        loaded.assert_start_raises_init_error(
+            extra_args=["-assumeutxo", f"-auheaders={headers_file}", "-autxout=txoutset.dat"],
+            expected_msg="Error: Loading a UTXO set from -autxout is not implemented yet.",
+            match=ErrorMatch.FULL_TEXT)
+
+        loaded.start(["-assumeutxo", f"-auheaders={headers_file}"])
+        # The run does its work and stops rather than starting the node: it exits
+        # cleanly, having done what it was asked to.
+        loaded.wait_until_stopped()
+        self.start_node(3)
+        loaded.assert_debug_log([b"the header chain is loaded"])
+
+        # The node has the headers and nothing else: no block data to go with
+        # them, and a chainstate at genesis.
+        assert_equal(loaded.getblockchaininfo()["headers"], SNAPSHOT_BASE_HEIGHT)
+        assert_equal(loaded.getblockchaininfo()["blocks"], 0)
+        assert_equal(loaded.getbestblockhash(), miner.getblockhash(0))
+        # The loaded chain is the tip of the block index and has no data; the
+        # active chain is still genesis, since the load brings no coins.
+        loaded_tips = [tip for tip in loaded.getchaintips() if tip["height"] == SNAPSHOT_BASE_HEIGHT]
+        assert_equal(len(loaded_tips), 1)
+        assert_equal(loaded_tips[0]["hash"], headers_base)
+        assert_equal(loaded_tips[0]["status"], "headers-only")
+        tips = loaded.getchaintips()
+
+        self.log.info("Checking a file the commitment does not cover is refused and changes nothing")
+        # A count after the genesis record: the commitment covers it and no
+        # header does, so the file folds to something else while every header in
+        # it is still one the accept path is happy with.
+        altered = bytearray(headers_file.read_bytes())
+        altered[80] = 0x02
+        not_the_chain = headers_file.with_name("not-the-chain.dat")
+        not_the_chain.write_bytes(altered)
+        self.stop_node(3)
+        loaded.assert_start_raises_init_error(
+            extra_args=["-assumeutxo", f"-auheaders={not_the_chain}"],
+            expected_msg=f"is not the chain committed to at height {SNAPSHOT_BASE_HEIGHT}",
+            match=ErrorMatch.PARTIAL_REGEX)
+
+        # Truncated, so it ends in the middle of a record: a file that reads as a
+        # shorter chain is not a file that says what it holds.
+        truncated = headers_file.with_name("truncated.dat")
+        truncated.write_bytes(headers_file.read_bytes()[:100])
+        loaded.assert_start_raises_init_error(
+            extra_args=["-assumeutxo", f"-auheaders={truncated}"],
+            expected_msg="bytes where a record belongs",
+            match=ErrorMatch.PARTIAL_REGEX)
+
+        # Neither of those got as far as writing the index, so the node is
+        # exactly as the load left it.
+        self.start_node(3)
+        assert_equal(loaded.getblockchaininfo()["headers"], SNAPSHOT_BASE_HEIGHT)
+        assert_equal(loaded.getblockchaininfo()["blocks"], 0)
+        assert_equal(loaded.getchaintips(), tips)
 
 @dataclass
 class Block:
