@@ -322,4 +322,59 @@ util::Result<void> WriteSnapshotChainstate(const fs::path& datadir, AutoFile& co
     return {};
 }
 
+util::Result<void> WritePrunedChainstate(const fs::path& datadir, AutoFile& coins_file,
+                                         uint64_t coins_expected, const uint256& base_blockhash,
+                                         int base_height, const AssumeutxoData& au_data,
+                                         const util::SignalInterrupt& interrupt)
+{
+    const fs::path chainstate_dir{datadir / fs::u8path("chainstate")};
+    const fs::path building_dir{fs::u8path(fs::PathToString(chainstate_dir) + ".new")};
+
+    // One chainstate, and it is the node's own: a directory already there is
+    // either an active chainstate or something else's, and coins written into it
+    // would end up in the set along with whatever it holds. The option is for a
+    // datadir with no chainstate at all.
+    if (fs::exists(chainstate_dir)) {
+        return util::Error{Untranslated(strprintf("Chainstate directory %s already exists; -assumeutxo is for a datadir with none",
+                                                  fs::PathToString(chainstate_dir)))};
+    }
+    // Left behind by a run interrupted before the rename. Nothing else looks at
+    // this name.
+    fs::remove_all(building_dir);
+
+    {
+        // The default cache size, so the write is predictable, and no syncing:
+        // the files are committed below, before the name is published.
+        CDBWrapper db{DBParams{
+            .path = building_dir,
+            .cache_bytes = DEFAULT_DB_CACHE_BATCH,
+            .obfuscate = true,
+            .nosync = true,
+        }};
+        if (auto written{WriteSnapshotCoins(coins_file, coins_expected, base_blockhash, base_height, au_data, db, interrupt)}; !written) {
+            fs::remove_all(building_dir);
+            return written;
+        }
+    }
+
+    // The coins went in without syncing, so their contents have to reach the
+    // disk before the name the node reads points at them.
+    if (!DirectoryFilesCommit(building_dir)) {
+        fs::remove_all(building_dir);
+        return util::Error{Untranslated(strprintf("Could not sync %s", fs::PathToString(building_dir)))};
+    }
+    // The rename is what publishes it: until it happens nothing has the name a
+    // node looks for, so a failure leaves the datadir as it was.
+    try {
+        DirectoryCommit(building_dir);
+        fs::rename(building_dir, chainstate_dir);
+        DirectoryCommit(datadir);
+    } catch (const std::exception& e) {
+        fs::remove_all(building_dir);
+        return util::Error{Untranslated(strprintf("Could not publish %s as %s: %s",
+                                                  fs::PathToString(building_dir), fs::PathToString(chainstate_dir), e.what()))};
+    }
+    return {};
+}
+
 } // namespace node

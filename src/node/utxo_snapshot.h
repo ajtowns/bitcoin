@@ -74,6 +74,21 @@ util::Result<void> WriteSnapshotChainstate(const fs::path& datadir, AutoFile& co
                                            int base_height, const AssumeutxoData& au_data,
                                            const util::SignalInterrupt& interrupt);
 
+//! Build the node's own chainstate database under `datadir` from a snapshot's
+//! coins, as though the node had downloaded, validated and pruned every block up
+//! to `base_blockhash`. The directory is written beside the name the node looks
+//! for and renamed into place, so a failure leaves no chainstate behind; one
+//! that is already there is refused rather than written into.
+//!
+//! Unlike WriteSnapshotChainstate() this writes a plain `chainstate/` and not a
+//! snapshot one: no base blockhash file, no separate directory, no
+//! Assumeutxo::UNVALIDATED. There is no block data either, so the node has to be
+//! in prune mode for the blocks to read as pruned rather than missing.
+util::Result<void> WritePrunedChainstate(const fs::path& datadir, AutoFile& coins_file,
+                                         uint64_t coins_expected, const uint256& base_blockhash,
+                                         int base_height, const AssumeutxoData& au_data,
+                                         const util::SignalInterrupt& interrupt);
+
 } // namespace node
 
 #endif // BITCOIN_NODE_UTXO_SNAPSHOT_H
