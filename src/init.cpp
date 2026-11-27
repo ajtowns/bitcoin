@@ -544,6 +544,9 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
             "(default: 0 = disable pruning blocks, 1 = allow manual pruning via RPC, >=%u = automatically prune block files to stay under the specified target size in MiB)", MIN_DISK_SPACE_FOR_BLOCK_FILES / 1_MiB), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-reindex", "If enabled, wipe chain state and block index, and rebuild them from blk*.dat files on disk. Also wipe and rebuild other optional indexes that are active. If an assumeutxo snapshot was loaded, its chainstate will be wiped as well. The snapshot can then be reloaded via RPC.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-reindex-chainstate", "If enabled, wipe chain state, and rebuild it from blk*.dat files on disk. If an assumeutxo snapshot was loaded, its chainstate will be wiped as well. The snapshot can then be reloaded via RPC.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-assumeutxo", "Load the header chain in -auheaders into the block index of a datadir with no chainstate, then stop; restart without it to run the node on what was loaded. The chain has to be the one an assumeutxo entry in chainparams commits to. -autxout, which would load the UTXO set the same way, is not implemented yet.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-auheaders=<file>", "The header chain to load with -assumeutxo: genesis to an assumeutxo base block, in the chunks its commitment is taken over, as dumptxoutset writes it with headers_only=1. Needs -assumeutxo.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-autxout=<file>", "The UTXO set to load with -assumeutxo: the file dumptxoutset writes. Not implemented yet; a run that sets it stops with an error.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-settings=<file>", strprintf("Specify path to dynamic settings data file. Can be disabled with -nosettings. File is written at runtime and not meant to be edited by users (use %s instead for custom settings). Relative paths will be prefixed by datadir location. (default: %s)", BITCOIN_CONF_FILENAME, BITCOIN_SETTINGS_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #if HAVE_SYSTEM
     argsman.AddArg("-startupnotify=<cmd>", "Execute command on startup.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -1039,6 +1042,18 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         }
     }
 
+    // -assumeutxo builds a datadir out of files, so the files have to be named:
+    // half of a load is not a state anything else reads. Saying so here means the
+    // error comes before the datadir is touched rather than out of the load.
+    const bool au_headers{args.IsArgSet("-auheaders")};
+    const bool au_txout{args.IsArgSet("-autxout")};
+    if (args.GetBoolArg("-assumeutxo", false)) {
+        if (au_txout) return InitError(_("Loading a UTXO set from -autxout is not implemented yet."));
+        if (!au_headers) return InitError(_("-assumeutxo needs -auheaders."));
+    } else if (au_headers || au_txout) {
+        return InitError(_("-auheaders and -autxout only mean something with -assumeutxo."));
+    }
+
     // If -forcednsseed is set to true, ensure -dnsseed has not been set to false
     if (args.GetBoolArg("-forcednsseed", DEFAULT_FORCEDNSSEED) && !args.GetBoolArg("-dnsseed", DEFAULT_DNSSEED)){
         return InitError(_("Cannot set -forcednsseed to true when setting -dnsseed to false."));
@@ -1462,6 +1477,35 @@ static ChainstateLoadResult InitAndLoadChainstate(
     }
     ChainstateManager& chainman = *node.chainman;
     if (chainman.m_interrupt) return {ChainstateLoadStatus::INTERRUPTED, {}};
+
+    // -assumeutxo does its work here: it wants the block index, not the
+    // chainstates, and it must not be running while either is being loaded or
+    // used. The work is the whole of what it does, so it asks the node to stop,
+    // and the restart without the option is the caller's job.
+    if (args.GetBoolArg("-assumeutxo", false)) {
+        LOCK(::cs_main);
+        // The block manager's own load, rather than ChainstateManager's, which
+        // wants a chainstate to exist already so it can pass that chainstate's
+        // snapshot hash down. There is none yet here, and this is the load that
+        // matters: the index in memory, with the coins databases still closed.
+        if (!chainman.m_blockman.LoadBlockIndexDB(/*snapshot_blockhash=*/std::nullopt)) {
+            return {ChainstateLoadStatus::FAILURE, _("Error opening block database")};
+        }
+        LogInfo("[assumeutxo] block index loaded");
+        const fs::path headers_file{fs::u8path(args.GetArg("-auheaders", ""))};
+        if (auto res{chainman.LoadHeadersFromFile(headers_file)}; !res) {
+            return {ChainstateLoadStatus::FAILURE,
+                    Untranslated(strprintf("Loading the header chain failed: %s", util::ErrorString(res).original))};
+        }
+        LogInfo("[assumeutxo] the header chain is loaded. Restart without -assumeutxo to use it.");
+        // Ask the node to stop rather than stopping it from here: exiting in the
+        // middle of this call tears down objects whose threads are still live.
+        // Raising the interrupt is also what makes INTERRUPTED the honest answer
+        // here, and it keeps the caller from offering a reindex, which is not
+        // what it wants.
+        (void)(*Assert(node.shutdown_signal))();
+        return {ChainstateLoadStatus::INTERRUPTED, {}};
+    }
 
     // This is defined and set here instead of inline in validation.h to avoid a hard
     // dependency between validation and index/base, since the latter is not in
