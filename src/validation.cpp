@@ -5025,7 +5025,8 @@ bool ChainstateManager::LoadBlockIndex()
     return true;
 }
 
-util::Result<void> ChainstateManager::LoadHeadersFromFile(const fs::path& path)
+util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& headers_path,
+                                                              const std::optional<fs::path>& txout_path)
 {
     AssertLockHeld(cs_main);
 
@@ -5046,7 +5047,7 @@ util::Result<void> ChainstateManager::LoadHeadersFromFile(const fs::path& path)
     // a failed load leaves behind is an index in memory that goes with the
     // process.
     BlockValidationState state;
-    const auto file{node::ReadHeaderFile(path, [&](int height, const CBlockHeader& header, uint64_t) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> util::Result<void> {
+    const auto file{node::ReadHeaderFile(headers_path, [&](int height, const CBlockHeader& header, uint64_t) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> util::Result<void> {
         AssertLockHeld(::cs_main);
         // min_pow_checked is true: the file is one the operator asked for, so
         // the question that flag stands for — is this chain worth the
@@ -5054,7 +5055,7 @@ util::Result<void> ChainstateManager::LoadHeadersFromFile(const fs::path& path)
         // accept path checks is not what the commitment is for.
         if (!AcceptBlockHeader(header, state, /*ppindex=*/nullptr, /*min_pow_checked=*/true)) {
             return util::Error{Untranslated(strprintf("%s: the header at height %d was rejected: %s",
-                                                      fs::PathToString(path), height, state.ToString()))};
+                                                      fs::PathToString(headers_path), height, state.ToString()))};
         }
         return {};
     })};
@@ -5067,27 +5068,103 @@ util::Result<void> ChainstateManager::LoadHeadersFromFile(const fs::path& path)
     const std::optional<AssumeutxoData> entry{GetParams().AssumeutxoForBlockhash(file->base_blockhash)};
     if (!entry) {
         return util::Error{Untranslated(strprintf("%s ends at height %d with block %s, which no assumeutxo entry commits to",
-                                                  fs::PathToString(path), file->height, file->base_blockhash.ToString()))};
+                                                  fs::PathToString(headers_path), file->height, file->base_blockhash.ToString()))};
     }
     if (file->height != entry->height) {
         return util::Error{Untranslated(strprintf("%s holds %d blocks, but the entry for block %s is at height %d",
-                                                  fs::PathToString(path), file->height + 1,
+                                                  fs::PathToString(headers_path), file->height + 1,
                                                   file->base_blockhash.ToString(), entry->height))};
     }
     if (file->commitment.hash != entry->hash_headers) {
         return util::Error{Untranslated(strprintf("%s is not the chain committed to at height %d: the file folds to %s, where chainparams has %s",
-                                                  fs::PathToString(path), entry->height,
+                                                  fs::PathToString(headers_path), entry->height,
                                                   file->commitment.hash.ToString(), entry->hash_headers.ToString()))};
     }
     if (file->commitment.tx_count != entry->m_chain_tx_count) {
         return util::Error{Untranslated(strprintf("%s holds %d transactions to height %d, where chainparams has %d",
-                                                  fs::PathToString(path), file->commitment.tx_count,
+                                                  fs::PathToString(headers_path), file->commitment.tx_count,
                                                   entry->height, entry->m_chain_tx_count))};
     }
 
+    if (txout_path) {
+        // The two files are written from the same target index, so a coins file
+        // whose metadata ends somewhere else cannot be the set this chain holds.
+        AutoFile coins_file{fsbridge::fopen(*txout_path, "rb")};
+        if (coins_file.IsNull()) {
+            return util::Error{Untranslated(strprintf("Could not open %s", fs::PathToString(*txout_path)))};
+        }
+        SnapshotMetadata metadata;
+        try {
+            coins_file >> metadata;
+            metadata.CheckNetwork(GetParams().MessageStart());
+        } catch (const std::ios_base::failure& e) {
+            return util::Error{Untranslated(strprintf("Could not read the metadata of %s: %s",
+                                                      fs::PathToString(*txout_path), e.what()))};
+        }
+        if (metadata.m_base_blockhash != file->base_blockhash) {
+            // Two hashes say nothing about how far apart the files are. The UTXO
+            // set file names its base by hash alone, so the height comes from the
+            // index and is only known when the block is one this node has.
+            const CBlockIndex* utxo_base{m_blockman.LookupBlockIndex(metadata.m_base_blockhash)};
+            return util::Error{Untranslated(strprintf(
+                "%s holds the UTXO set for block %s (height %s), but %s ends at block %s (height %d)",
+                fs::PathToString(*txout_path), metadata.m_base_blockhash.ToString(),
+                utxo_base != nullptr ? strprintf("%d", utxo_base->nHeight) : std::string{"unknown"},
+                fs::PathToString(headers_path), file->base_blockhash.ToString(), file->height))};
+        }
+
+        // The node's own chainstate, from the coins the entry commits to, and no
+        // base blockhash file: not a snapshot chainstate, the chainstate a node
+        // that had downloaded, validated and pruned the chain would have. A
+        // failure here leaves nothing behind, which is why the index is not
+        // written until after it.
+        if (auto written{node::WritePrunedChainstate(m_options.datadir, coins_file, metadata.m_coins_count,
+                                                     metadata.m_base_blockhash, entry->height, *entry, m_interrupt)};
+            !written) {
+            return util::Error{util::ErrorString(written)};
+        }
+
+        // The index gets the shape a chain whose blocks had been connected would
+        // have: the transaction count of each block and the running total, which
+        // is what the coins say the chain holds, and the validity that goes with
+        // them. BLOCK_HAVE_DATA is deliberately not set: there is no block data,
+        // and with the prune flag below that is what a pruned block looks like.
+        const auto indexed{node::ReadHeaderFile(headers_path, [&](int height, const CBlockHeader& header, uint64_t n_tx) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> util::Result<void> {
+            AssertLockHeld(::cs_main);
+            CBlockIndex* index{m_blockman.LookupBlockIndex(header.GetHash())};
+            if (!index) {
+                return util::Error{Untranslated(strprintf("%s: the header at height %d is not in the block index",
+                                                          fs::PathToString(headers_path), height))};
+            }
+            index->nTx = n_tx;
+            index->m_chain_tx_count = (index->pprev ? index->pprev->m_chain_tx_count : 0) + n_tx;
+            index->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+            // The blocks without data were pruned, not lost, and the dataless
+            // ancestors have to read as though the witness data had been seen:
+            // Chainstate::NeedsRedownload() asks for a reindex otherwise.
+            if (DeploymentActiveAt(*index, *this, Consensus::DEPLOYMENT_SEGWIT)) {
+                index->nStatus |= BLOCK_OPT_WITNESS;
+            }
+            m_blockman.m_dirty_blockindex.insert(index);
+            return {};
+        })};
+        if (!indexed) return util::Error{util::ErrorString(indexed)};
+
+        // The blocks the chainstate has no data for were pruned, not missing:
+        // this is the flag IsBlockPruned() keys off. A node refuses to read a
+        // datadir with it set unless it is running in prune mode, which is why
+        // -autxout needs -prune.
+        m_blockman.m_have_pruned = true;
+        m_blockman.m_block_tree_db->WriteFlag("prunedblockfiles", true);
+
+        LogInfo("[assumeutxo] %s: the UTXO set is written as the chainstate, the tip at height %d",
+                fs::PathToString(*txout_path), entry->height);
+    }
+
+    // Nothing reaches the disk until every check has passed.
     m_blockman.WriteBlockIndexDB();
     LogInfo("[assumeutxo] %s: %d headers loaded, to height %d, the commitment %s matches the entry",
-            fs::PathToString(path), file->height + 1, file->height, file->commitment.hash.ToString());
+            fs::PathToString(headers_path), file->height + 1, file->height, file->commitment.hash.ToString());
     return {};
 }
 

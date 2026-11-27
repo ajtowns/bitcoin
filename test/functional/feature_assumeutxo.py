@@ -843,14 +843,15 @@ class AssumeutxoTest(BitcoinTestFramework):
 
         self.test_sync_to_most_work_chain_after_background_validation()
 
-        self.test_load_headers_file(n0, headers_file, headers_base)
+        self.test_load_headers_file(n0, headers_file, headers_base, dump_output4, dump_output)
 
-    def test_load_headers_file(self, miner, headers_file, headers_base):
-        """-assumeutxo -auheaders puts a header chain from a file into a node
-        that has none, once the file has been checked against the assumeutxo
-        commitment in chainparams; the node then stops and the restart runs on
-        what was loaded. Only the header half of the load is implemented, so
-        -autxout is refused."""
+    def test_load_headers_file(self, miner, headers_file, headers_base, other_height, utxo_dump):
+        """-assumeutxo loads the two files a node's datadir would otherwise build
+        by downloading: -auheaders puts the header chain in the block index, and
+        -autxout the UTXO set in the node's own chainstate, both held against the
+        assumeutxo commitment in chainparams first. The run then stops, and the
+        restart is a node that has the chain to the snapshot's base and nothing
+        below it left to download."""
         self.log.info("Testing loading a header chain file at startup")
 
         loaded = self.nodes[3]
@@ -868,10 +869,13 @@ class AssumeutxoTest(BitcoinTestFramework):
             extra_args=["-assumeutxo"],
             expected_msg="Error: -assumeutxo needs -auheaders.",
             match=ErrorMatch.FULL_TEXT)
+        # -autxout needs the node in prune mode: the chainstate it writes is one
+        # whose blocks have no data, and a node refuses to read that back unless
+        # the blocks can read as pruned rather than missing.
         loaded.assert_start_raises_init_error(
-            extra_args=["-assumeutxo", f"-auheaders={headers_file}", "-autxout=txoutset.dat"],
-            expected_msg="Error: Loading a UTXO set from -autxout is not implemented yet.",
-            match=ErrorMatch.FULL_TEXT)
+            extra_args=["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={utxo_dump['path']}"],
+            expected_msg="Error: -autxout needs -prune:",
+            match=ErrorMatch.PARTIAL_REGEX)
 
         loaded.start(["-assumeutxo", f"-auheaders={headers_file}"])
         # The run does its work and stops rather than starting the node: it exits
@@ -922,6 +926,60 @@ class AssumeutxoTest(BitcoinTestFramework):
         assert_equal(loaded.getblockchaininfo()["headers"], SNAPSHOT_BASE_HEIGHT)
         assert_equal(loaded.getblockchaininfo()["blocks"], 0)
         assert_equal(loaded.getchaintips(), tips)
+
+        # The UTXO half. What it writes is the node's own chainstate, so a datadir
+        # that already has one is refused rather than written into. The whole of
+        # stderr is that refusal: a load that was refused is not a database to
+        # build again, so there is no reindex to suggest and no second line.
+        self.stop_node(3)
+        loaded.assert_start_raises_init_error(
+            extra_args=["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={utxo_dump['path']}", "-prune=1"],
+            expected_msg=f"Error: Loading with -assumeutxo failed: Chainstate directory {loaded.chain_path / 'chainstate'} already exists; -assumeutxo is for a datadir with none",
+            match=ErrorMatch.FULL_TEXT)
+
+        self.log.info("Testing loading a UTXO set file as the node's own chainstate")
+        # The run above wrote the index, so the coins half needs a datadir with
+        # nothing in it.
+        self.cleanup_folder(loaded.chain_path)
+        loaded.start(["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={utxo_dump['path']}", "-prune=1"])
+        loaded.wait_until_stopped()
+        # Not the options that loaded it: what the datadir now holds needs prune
+        # mode to be read.
+        self.start_node(3, extra_args=["-prune=1"])
+        loaded.assert_debug_log([b"the header chain and the UTXO set are loaded"])
+
+        # One chainstate, the node's own, at the snapshot's base: a node that had
+        # downloaded, validated and pruned everything below it looks like this.
+        info = loaded.getblockchaininfo()
+        assert_equal(info["headers"], SNAPSHOT_BASE_HEIGHT)
+        assert_equal(info["blocks"], SNAPSHOT_BASE_HEIGHT)
+        assert_equal(info["bestblockhash"], headers_base)
+        assert_equal(info["pruned"], True)
+        chain_tips = loaded.getchaintips()
+        assert_equal(len(chain_tips), 1)
+        assert_equal(chain_tips[0]["height"], SNAPSHOT_BASE_HEIGHT)
+        assert_equal(chain_tips[0]["status"], "active")
+        # The coins are the set the entry commits to: the hash the dump reported
+        # for this height is the hash the loaded chainstate has to have.
+        assert_equal(loaded.gettxoutsetinfo()["hash_serialized_3"], utxo_dump["txoutset_hash"])
+
+        self.log.info("Checking a UTXO set file for another height is refused and changes nothing")
+        self.stop_node(3)
+        self.cleanup_folder(loaded.chain_path)
+        loaded.assert_start_raises_init_error(
+            extra_args=["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={other_height['path']}", "-prune=1"],
+            # The heights are what say how far out the file is, so the message
+            # carries them: 298 for the set, 299 for where the header file ends.
+            expected_msg=r"holds the UTXO set for block .+ \(height 298\), but .+ ends at block .+ \(height 299\)",
+            match=ErrorMatch.PARTIAL_REGEX)
+        # Nothing was published and the index was not written either: the two
+        # files are one load, so a start with neither is a node at genesis.
+        assert_equal((loaded.chain_path / "chainstate").exists(), False)
+        assert_equal((loaded.chain_path / "chainstate.new").exists(), False)
+        self.start_node(3)
+        assert_equal(loaded.getblockchaininfo()["blocks"], 0)
+        assert_equal(loaded.getblockchaininfo()["headers"], 0)
+        self.stop_node(3)
 
 @dataclass
 class Block:
