@@ -1339,6 +1339,26 @@ public:
     //! Return pointer to the Chainstate if it is loaded.
     Chainstate* LoadAssumeutxoChainstate() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+    /**
+     * Read a header chain file into the block index, connecting no blocks.
+     *
+     * Meant to run before the chainstates are loaded, when the block index is
+     * available and the coins database is not. Every header in the file goes
+     * through the accept path, so its proof of work, difficulty, timestamp and
+     * linkage are checked as they are for a peer's headers; and the file has to
+     * end at a block an assumeutxo chainparams entry commits to, and fold to
+     * that entry's header hash and transaction count, before any of it is
+     * written. Nothing checks a transaction, since there are none to check: the
+     * commitment is what the header chain is checked against, the way the UTXO
+     * set's own hash is what the coins are.
+     *
+     * What is left is a datadir with a header chain and no block data, whose
+     * blocks read as still to come: the state a node is in when it has
+     * synchronised headers and nothing else. Headers it already has are left
+     * alone, so reading the same file again does nothing.
+     */
+    util::Result<void> LoadHeadersFromFile(const fs::path& path) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     //! Add new chainstate.
     Chainstate& AddChainstate(std::unique_ptr<Chainstate> chainstate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 

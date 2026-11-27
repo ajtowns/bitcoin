@@ -32,6 +32,7 @@ add_library(bitcoinkernel
   ../hash.cpp
   ../node/blockstorage.cpp
   ../node/chainstate.cpp
+  ../node/headers_commitment.cpp
   ../node/utxo_snapshot.cpp
   ../policy/ephemeral_policy.cpp
   ../policy/feerate.cpp

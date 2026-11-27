@@ -9,7 +9,9 @@
 #include <streams.h>
 #include <sync.h>
 #include <uint256.h>
+#include <util/fs.h>
 #include <util/mmr.h>
+#include <util/result.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +19,7 @@
 #include <span>
 #include <vector>
 
+class CBlockHeader;
 class CBlockIndex;
 class CChain;
 class CChainParams;
@@ -112,6 +115,28 @@ Chunk WriteHeaders(AutoFile& file, const CBlockIndex& base) EXCLUSIVE_LOCKS_REQU
  *  this chain is skipped, since there is nothing to compare against. */
 void CheckHeadersCommitments(const CChain& chain, const BlockManager& blockman, const CChainParams& params)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+/** A header file's contents: the commitment over its chunks, and the block its
+ *  last record is. */
+struct HeaderChainFile {
+    Chunk commitment;
+    uint256 base_blockhash;
+    int height;
+};
+
+/** Read a header file, calling `on_record` for every record in it — the height
+ *  that record is at, the header it holds and the transactions in that block —
+ *  and returning what the file holds and what it folds to.
+ *
+ *  What the file says about itself is checked here: the framing (a chunk's
+ *  leading hash is the block before its first record, zeros for the first
+ *  chunk, since the chain opens at genesis), the record layout, and that the
+ *  file ends at a record boundary rather than with a partial record. What the
+ *  headers *mean* is the caller's, which is what lets the same walk serve a
+ *  read that only folds the file and a read that puts its headers in the block
+ *  index as well. */
+util::Result<HeaderChainFile> ReadHeaderFile(const fs::path& path,
+                                             const std::function<util::Result<void>(int, const CBlockHeader&, uint64_t)>& on_record);
 } // namespace node
 
 #endif // BITCOIN_NODE_HEADERS_COMMITMENT_H

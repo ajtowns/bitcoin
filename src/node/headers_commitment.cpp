@@ -11,9 +11,12 @@
 #include <serialize.h>
 #include <span.h>
 #include <streams.h>
+#include <util/fs.h>
 #include <util/log.h>
+#include <util/result.h>
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <span>
 #include <string>
@@ -171,5 +174,131 @@ void CheckHeadersCommitments(const CChain& chain, const BlockManager& blockman, 
             ++next;
         }
     }
+}
+
+namespace {
+/** Walk a header file: for every record in it the header the record holds and
+ *  the transactions in that block, and for every closed chunk the bytes the
+ *  commitment hashes.
+ *
+ *  A chunk leads with the hash of the block before its first record, zeros for
+ *  the first chunk, since the chain opens at genesis. A record is a header
+ *  without its previous block hash, which that hash in front gives it, and the
+ *  number of transactions in the block as a compact size. The last chunk holds
+ *  fewer records than COMMITMENT_CHUNK_RECORDS unless the count divides.
+ *
+ *  The end of the file is only an end at a record boundary: bytes left over
+ *  from a record, or from a count, are an error, so a truncated file cannot
+ *  read as a shorter chain. */
+util::Result<void> WalkHeaderFile(AutoFile& file, const fs::path& path, uint64_t size,
+                                  const std::function<util::Result<void>(int, const CBlockHeader&, uint64_t)>& on_record,
+                                  const std::function<void(std::span<const unsigned char>, uint64_t)>& on_chunk)
+{
+    uint64_t pos{0};
+    const auto read_bytes = [&](std::span<std::byte> out) {
+        if (pos + out.size() > size) return false;
+        file.read(out);
+        pos += out.size();
+        return true;
+    };
+
+    int height{0};
+    uint256 last{}; // the hash of the block before this one: zeros before genesis
+    std::vector<unsigned char> chunk;
+    chunk.reserve(COMMITMENT_CHUNK_RECORDS * 49 + 32);
+
+    while (pos < size) {
+        uint256 lead;
+        if (!read_bytes(MakeWritableByteSpan(lead))) {
+            return util::Error{Untranslated(strprintf("%s: %d bytes where a chunk's leading hash belongs",
+                                                      fs::PathToString(path), size - pos))};
+        }
+        if (lead != last) {
+            return util::Error{Untranslated(strprintf("%s: the chunk at offset %d leads with %s, where the block before it is %s",
+                                                      fs::PathToString(path), pos - 32, lead.ToString(), last.ToString()))};
+        }
+        chunk.clear();
+        AppendBytes(chunk, MakeUCharSpan(lead));
+        uint64_t chunk_tx_count{0};
+        size_t records{0};
+
+        while (records < COMMITMENT_CHUNK_RECORDS && pos < size) {
+            std::array<unsigned char, 48> record;
+            if (!read_bytes(std::as_writable_bytes(std::span{record}))) {
+                return util::Error{Untranslated(strprintf("%s: %d bytes where a record belongs, at height %d",
+                                                          fs::PathToString(path), size - pos, height))};
+            }
+            std::array<unsigned char, 2> count;
+            if (!read_bytes(std::as_writable_bytes(std::span{count}))) {
+                return util::Error{Untranslated(strprintf("%s: no transaction count after the header at height %d",
+                                                          fs::PathToString(path), height))};
+            }
+            // Two bytes, little endian: the same width the writer uses, and the
+            // same bound on what it can hold.
+            const uint64_t n_tx{count[0] | (uint64_t{count[1]} << 8)};
+            // The chunk's bytes are the bytes the commitment is taken over: the
+            // record, and the count as the file writes it.
+            AppendBytes(chunk, record);
+            AppendBytes(chunk, MakeUCharSpan(count));
+            chunk_tx_count += n_tx;
+
+            // The header, rebuilt with the previous block's hash back where the
+            // record left it out: version, previous block hash, merkle root,
+            // time, bits, nonce.
+            CBlockHeader header;
+            {
+                SpanReader reader{std::span<const unsigned char>{record}};
+                reader >> header.nVersion >> header.hashMerkleRoot >> header.nTime >> header.nBits >> header.nNonce;
+            }
+            header.hashPrevBlock = last;
+            if (auto res{on_record(height, header, n_tx)}; !res) return res;
+            last = header.GetHash();
+            ++height;
+            ++records;
+        }
+        if (records == 0) {
+            return util::Error{Untranslated(strprintf("%s: the chunk at offset %d holds no records",
+                                                      fs::PathToString(path), pos - 32))};
+        }
+        on_chunk(chunk, chunk_tx_count);
+    }
+    return {};
+}
+} // namespace
+
+util::Result<HeaderChainFile> ReadHeaderFile(const fs::path& path, const std::function<util::Result<void>(int, const CBlockHeader&, uint64_t)>& on_record)
+{
+    uint64_t size{0};
+    try {
+        size = fs::file_size(path);
+    } catch (const fs::filesystem_error& e) {
+        return util::Error{Untranslated(strprintf("Could not read %s: %s", fs::PathToString(path), e.code().message()))};
+    }
+
+    AutoFile file{fsbridge::fopen(path, "rb")};
+    if (file.IsNull()) return util::Error{Untranslated(strprintf("Could not open %s", fs::PathToString(path)))};
+
+    HeaderChainFile result{{}, {}, -1};
+    std::vector<Chunk> chunks;
+    {
+        try {
+            if (auto res{WalkHeaderFile(file, path, size,
+                                        [&](int height, const CBlockHeader& header, uint64_t n_tx) -> util::Result<void> {
+                                            result.base_blockhash = header.GetHash();
+                                            result.height = height;
+                                            return on_record(height, header, n_tx);
+                                        },
+                                        [&](std::span<const unsigned char> bytes, uint64_t tx_count) {
+                                            chunks.push_back(Chunk{ChunkHash(bytes), tx_count});
+                                        })}; !res) {
+                return util::Error{util::ErrorString(res)};
+            }
+        } catch (const std::ios_base::failure& e) {
+            return util::Error{Untranslated(strprintf("Could not read %s: %s", fs::PathToString(path), e.what()))};
+        }
+    }
+    if (result.height < 0) return util::Error{Untranslated(strprintf("%s holds no headers", fs::PathToString(path)))};
+    result.commitment = FoldChunks(chunks);
+    return result;
 }
 } // namespace node

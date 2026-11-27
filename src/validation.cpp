@@ -31,6 +31,7 @@
 #include <kernel/warning.h>
 #include <logging/timer.h>
 #include <node/blockstorage.h>
+#include <node/headers_commitment.h>
 #include <node/utxo_snapshot.h>
 #include <policy/ephemeral_policy.h>
 #include <policy/policy.h>
@@ -5022,6 +5023,72 @@ bool ChainstateManager::LoadBlockIndex()
         }
     }
     return true;
+}
+
+util::Result<void> ChainstateManager::LoadHeadersFromFile(const fs::path& path)
+{
+    AssertLockHeld(cs_main);
+
+    // The datadir this runs on is one no node has started on, which is what the
+    // option is for, and an index that already holds genesis stops a start from
+    // writing genesis's block: with no block there is nothing to connect, so the
+    // chainstate has no tip and the node waits for a genesis it will never see.
+    // Doing it here, before any header goes in, leaves the datadir the way a
+    // first start would: genesis in the index, its block on disk.
+    if (!LoadGenesisBlock()) {
+        return util::Error{Untranslated("Could not write the genesis block")};
+    }
+
+    // The headers go in as they are read, and what the file folds to is known
+    // only when it ends, so a file that turns out not to be the committed chain
+    // has its headers in the index by then. None of that reaches the disk until
+    // the checks below pass, though, so the datadir is the same either way; what
+    // a failed load leaves behind is an index in memory that goes with the
+    // process.
+    BlockValidationState state;
+    const auto file{node::ReadHeaderFile(path, [&](int height, const CBlockHeader& header, uint64_t) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> util::Result<void> {
+        AssertLockHeld(::cs_main);
+        // min_pow_checked is true: the file is one the operator asked for, so
+        // the question that flag stands for — is this chain worth the
+        // proof-of-work work — has been answered by naming it, and what the
+        // accept path checks is not what the commitment is for.
+        if (!AcceptBlockHeader(header, state, /*ppindex=*/nullptr, /*min_pow_checked=*/true)) {
+            return util::Error{Untranslated(strprintf("%s: the header at height %d was rejected: %s",
+                                                      fs::PathToString(path), height, state.ToString()))};
+        }
+        return {};
+    })};
+    if (!file) return util::Error{util::ErrorString(file)};
+
+    // The file does not say what height its base is at, and the block it ends at
+    // is what ties it to an entry: an entry commits to that block's hash, to its
+    // height and to the transactions up to it, so a file ending at a real block
+    // that is not the base of the chain it holds cannot pass.
+    const std::optional<AssumeutxoData> entry{GetParams().AssumeutxoForBlockhash(file->base_blockhash)};
+    if (!entry) {
+        return util::Error{Untranslated(strprintf("%s ends at height %d with block %s, which no assumeutxo entry commits to",
+                                                  fs::PathToString(path), file->height, file->base_blockhash.ToString()))};
+    }
+    if (file->height != entry->height) {
+        return util::Error{Untranslated(strprintf("%s holds %d blocks, but the entry for block %s is at height %d",
+                                                  fs::PathToString(path), file->height + 1,
+                                                  file->base_blockhash.ToString(), entry->height))};
+    }
+    if (file->commitment.hash != entry->hash_headers) {
+        return util::Error{Untranslated(strprintf("%s is not the chain committed to at height %d: the file folds to %s, where chainparams has %s",
+                                                  fs::PathToString(path), entry->height,
+                                                  file->commitment.hash.ToString(), entry->hash_headers.ToString()))};
+    }
+    if (file->commitment.tx_count != entry->m_chain_tx_count) {
+        return util::Error{Untranslated(strprintf("%s holds %d transactions to height %d, where chainparams has %d",
+                                                  fs::PathToString(path), file->commitment.tx_count,
+                                                  entry->height, entry->m_chain_tx_count))};
+    }
+
+    m_blockman.WriteBlockIndexDB();
+    LogInfo("[assumeutxo] %s: %d headers loaded, to height %d, the commitment %s matches the entry",
+            fs::PathToString(path), file->height + 1, file->height, file->commitment.hash.ToString());
+    return {};
 }
 
 bool ChainstateManager::LoadGenesisBlock()
