@@ -1605,6 +1605,20 @@ static ChainstateLoadResult InitAndLoadChainstate(
             // place. Nothing else holds it yet, which is what makes replacing it
             // safe, so this has to stay before the components that would.
             if (assumeutxo->asked) {
+                // The node runs at genesis from here until the snapshot lands. A
+                // chainstate with no tip at all is a state the rpc and the network
+                // code have never been given and would have to cope with; the load
+                // replaces a chainstate whose tip is genesis, which is what a node
+                // that has connected genesis and nothing else looks like. On a
+                // datadir the load is for this connects genesis and nothing else;
+                // on one that has blocks to build from it builds that chain, and
+                // the load then refuses the datadir for having a chain, which is
+                // the right answer for a datadir that has one.
+                if (WITH_LOCK(::cs_main, return chainman.ActiveChainstate().m_chain.Tip() == nullptr)) {
+                    if (auto result{chainman.ActivateBestChains()}; !result) {
+                        return {ChainstateLoadStatus::FAILURE, util::ErrorString(result)};
+                    }
+                }
                 LOCK(::cs_main);
                 const fs::path headers_file{fs::u8path(args.GetArg("-auheaders", ""))};
                 std::optional<fs::path> txout_file;
@@ -2294,13 +2308,23 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         }
         // Load mempool from disk
         if (auto* pool{chainman.ActiveChainstate().GetMempool()}) {
-            const bool loaded{LoadMempool(*pool, ShouldPersistMempool(args) ? MempoolPath(args) : fs::path{}, chainman.ActiveChainstate(), {})};
-            // A shutdown request sets m_interrupt and aborts the mempool load, which is not a
-            // load failure, so only notify the fee estimator when the load actually failed.
-            if (node.fee_estimator_man && !chainman.m_interrupt && !loaded) {
-                node.fee_estimator_man->MempoolLoadFailed();
+            if (chainman.IsWaitingForSnapshot()) {
+                // The pool would be every transaction the file holds and all of
+                // them rejected: the chainstate is at genesis, and the set they
+                // spend from has not arrived. Leave it empty and tell the fee
+                // estimator the load was tried, which is what a node that has
+                // just taken a snapshot has.
+                LogInfo("Not loading the mempool while the node waits for its snapshot");
+                pool->SetLoadTried(true);
+            } else {
+                const bool loaded{LoadMempool(*pool, ShouldPersistMempool(args) ? MempoolPath(args) : fs::path{}, chainman.ActiveChainstate(), {})};
+                // A shutdown request sets m_interrupt and aborts the mempool load, which is not a
+                // load failure, so only notify the fee estimator when the load actually failed.
+                if (node.fee_estimator_man && !chainman.m_interrupt && !loaded) {
+                    node.fee_estimator_man->MempoolLoadFailed();
+                }
+                pool->SetLoadTried(!chainman.m_interrupt);
             }
-            pool->SetLoadTried(!chainman.m_interrupt);
         }
     });
 

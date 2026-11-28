@@ -990,10 +990,23 @@ private:
 
     /**
      * Whether the node is waiting for a snapshot to be loaded into the
-     * chainstate it will run on, which is what the startup import starts it in.
-     * While it is set no block is downloaded or connected: the chain is the
-     * snapshot's, not one built from blocks. Lock-free, since the network code
-     * reads it, the same way it reads the IBD status.
+     * chainstate it will run on. While true, the node sits at genesis.
+     *
+     * - validation holds the chain there and connects nothing else: while this
+     *   is set, activation's most-work chain is genesis, so a block the index
+     *   holds -- from -loadblock, a reindex, or a chainstate that was thrown
+     *   away -- is not connected either. Genesis is connected before the load,
+     *   so the state a snapshot load is called from is a chainstate whose tip is
+     *   genesis;
+     * - the network code runs as usual, except that it asks for no blocks and
+     *   takes none, and the on-disk mempool is not read: headers are not blocks
+     *   and are still synchronised, and transactions are held off by IBD;
+     * - rpc works as it does on any node at genesis;
+     * - the load is the only thing that ends it, clearing this as it publishes
+     *   the coins.
+     *
+     * Lock-free, since the network code reads it, the same way it reads the IBD
+     * status.
      */
     std::atomic_bool m_waiting_for_snapshot_load{false};
 
