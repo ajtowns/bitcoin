@@ -1605,19 +1605,15 @@ static ChainstateLoadResult InitAndLoadChainstate(
             // place. Nothing else holds it yet, which is what makes replacing it
             // safe, so this has to stay before the components that would.
             if (assumeutxo->asked) {
-                // The node runs at genesis from here until the snapshot lands. A
+                // The node runs at genesis from here until the snapshot lands: a
                 // chainstate with no tip at all is a state the rpc and the network
-                // code have never been given and would have to cope with; the load
-                // replaces a chainstate whose tip is genesis, which is what a node
-                // that has connected genesis and nothing else looks like. On a
-                // datadir the load is for this connects genesis and nothing else;
-                // on one that has blocks to build from it builds that chain, and
-                // the load then refuses the datadir for having a chain, which is
-                // the right answer for a datadir that has one.
-                if (WITH_LOCK(::cs_main, return chainman.ActiveChainstate().m_chain.Tip() == nullptr)) {
-                    if (auto result{chainman.ActivateBestChains()}; !result) {
-                        return {ChainstateLoadStatus::FAILURE, util::ErrorString(result)};
-                    }
+                // code have never been given, and the load replaces a chainstate
+                // whose tip is genesis. Activating is how genesis gets connected on
+                // any node, and while the flag is set genesis is all that
+                // activation may connect (Chainstate::ActivateBestChain); a
+                // chainstate that already has a tip is left as it is.
+                if (auto result{chainman.ActivateBestChains()}; !result) {
+                    return {ChainstateLoadStatus::FAILURE, util::ErrorString(result)};
                 }
                 LOCK(::cs_main);
                 const fs::path headers_file{fs::u8path(args.GetArg("-auheaders", ""))};

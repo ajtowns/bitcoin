@@ -992,12 +992,15 @@ private:
      * Whether the node is waiting for a snapshot to be loaded into the
      * chainstate it will run on. While true, the node sits at genesis.
      *
-     * - validation holds the chain there and connects nothing else: while this
-     *   is set, activation's most-work chain is genesis, so a block the index
-     *   holds -- from -loadblock, a reindex, or a chainstate that was thrown
-     *   away -- is not connected either. Genesis is connected before the load,
-     *   so the state a snapshot load is called from is a chainstate whose tip is
-     *   genesis;
+     * - validation connects nothing while this is set: activation leaves the
+     *   chain the datadir came with, and connects genesis only when it has none,
+     *   so a block the index holds -- from -loadblock, a reindex, or a chainstate
+     *   that was thrown away -- is not connected either. So the state a snapshot
+     *   load is called from is a chainstate at genesis, or one the datadir has
+     *   run to or past with the snapshot's block on it -- and that last wants no
+     *   load at all, the chain being the one the node should run on, so the load
+     *   says so and leaves it, where a chain below the block, one the node has
+     *   built part of for itself, is refused;
      * - the network code runs as usual, except that it asks for no blocks and
      *   takes none, and the on-disk mempool is not read: headers are not blocks
      *   and are still synchronised, and transactions are held off by IBD;

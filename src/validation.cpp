@@ -3468,7 +3468,18 @@ bool Chainstate::ActivateBestChain(BlockValidationState& state, std::shared_ptr<
                 std::vector<ConnectedBlock> connected_blocks; // Destructed before cs_main is unlocked
 
                 if (pindexMostWork == nullptr) {
-                    pindexMostWork = FindMostWorkChain();
+                    // While the node is waiting for its chain to arrive as a
+                    // snapshot, the chain it runs is the one the datadir came with,
+                    // or genesis if it came with none: a block the index holds
+                    // belongs to a chain it is not running -- one from -loadblock or
+                    // a reindex as much as one from a peer. So the only block to
+                    // connect is genesis, and only when there is nothing connected:
+                    // a chainstate that has a chain is not one this may take apart.
+                    if (m_chainman.IsWaitingForSnapshot()) {
+                        pindexMostWork = m_chain.Tip() == nullptr ? m_blockman.LookupBlockIndex(m_chainman.GetParams().GenesisBlock().GetHash()) : nullptr;
+                    } else {
+                        pindexMostWork = FindMostWorkChain();
+                    }
                 }
 
                 // Whether we have anything to do at all.
