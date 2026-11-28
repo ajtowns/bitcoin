@@ -5027,19 +5027,10 @@ bool ChainstateManager::LoadBlockIndex()
 
 util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& headers_path,
                                                               const std::optional<fs::path>& txout_path,
+                                                              const AssumeutxoData& au_data,
                                                               const std::function<void()>& coins_error_cb)
 {
     AssertLockHeld(cs_main);
-
-    // What the UTXO set replaces is the chainstate the node runs on, so the load
-    // is for one that has nothing connected: a chainstate with a block connected
-    // holds coins the snapshot does not, and the datadir is one a node has
-    // already run on. A chainstate that has just been loaded has no tip.
-    Chainstate& chainstate{CurrentChainstate()};
-    if (chainstate.m_chain.Height() > 0) {
-        return util::Error{Untranslated(strprintf("%s has a chain to height %d; -assumeutxo loads into a chainstate with nothing connected",
-                                                  fs::PathToString(chainstate.StoragePath()), chainstate.m_chain.Height()))};
-    }
 
     // What the file folds to is known only when it has been read, and the checks
     // below are about the whole of it, so this read accepts nothing: a file that
@@ -5052,29 +5043,25 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
     })};
     if (!file) return util::Error{util::ErrorString(file)};
 
-    // The file does not say what height its base is at, and the block it ends at
-    // is what ties it to an entry: an entry commits to that block's hash, to its
-    // height and to the transactions up to it, so a file ending at a real block
-    // that is not the base of the chain it holds cannot pass.
-    const std::optional<AssumeutxoData> entry{GetParams().AssumeutxoForBlockhash(file->base_blockhash)};
-    if (!entry) {
-        return util::Error{Untranslated(strprintf("%s ends at height %d with block %s, which no assumeutxo entry commits to",
-                                                  fs::PathToString(headers_path), file->height, file->base_blockhash.ToString()))};
+    // The file is the chain the snapshot was picked for, or it is not: it has to
+    // end at the block the entry commits to, and fold to the header commitment
+    // and transaction count that entry carries. The height it ends at is its own
+    // (the record count says it), so a file for another chain is reported with
+    // both heights rather than only with its block hash.
+    if (file->base_blockhash != au_data.blockhash) {
+        return util::Error{Untranslated(strprintf("%s ends at block %s (height %d), where the snapshot is height %d at block %s",
+                                                  fs::PathToString(headers_path), file->base_blockhash.ToString(), file->height,
+                                                  au_data.height, au_data.blockhash.ToString()))};
     }
-    if (file->height != entry->height) {
-        return util::Error{Untranslated(strprintf("%s holds %d blocks, but the entry for block %s is at height %d",
-                                                  fs::PathToString(headers_path), file->height + 1,
-                                                  file->base_blockhash.ToString(), entry->height))};
-    }
-    if (file->commitment.hash != entry->hash_headers) {
+    if (file->commitment.hash != au_data.hash_headers) {
         return util::Error{Untranslated(strprintf("%s is not the chain committed to at height %d: the file folds to %s, where chainparams has %s",
-                                                  fs::PathToString(headers_path), entry->height,
-                                                  file->commitment.hash.ToString(), entry->hash_headers.ToString()))};
+                                                  fs::PathToString(headers_path), au_data.height,
+                                                  file->commitment.hash.ToString(), au_data.hash_headers.ToString()))};
     }
-    if (file->commitment.tx_count != entry->m_chain_tx_count) {
+    if (file->commitment.tx_count != au_data.m_chain_tx_count) {
         return util::Error{Untranslated(strprintf("%s holds %d transactions to height %d, where chainparams has %d",
                                                   fs::PathToString(headers_path), file->commitment.tx_count,
-                                                  entry->height, entry->m_chain_tx_count))};
+                                                  au_data.height, au_data.m_chain_tx_count))};
     }
 
     // The headers go in now, through the accept path. The file is read a second
@@ -5101,6 +5088,37 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
     }
 
     if (txout_path) {
+        // What the UTXO set replaces is the chainstate the node runs on, and the
+        // snapshot's block is where the chain the set is for starts. So what the
+        // set is for is a chainstate that does not have that block. A chain above
+        // genesis but below the block is one the node has built part of for
+        // itself, which wants the chainstate deleted and the node started again,
+        // and a chain that has run past the block without it is a different chain:
+        // both are refused, with a message that says which is which.
+        const CBlockIndex* pindex_base{m_blockman.LookupBlockIndex(au_data.blockhash)};
+        Assert(pindex_base != nullptr); // the headers above are in the index
+        Chainstate& chainstate{CurrentChainstate()};
+        // The block the snapshot is for can already be on the chain the datadir
+        // has: the node has run to it or past it, and the coins it is running on
+        // are the ones the snapshot would give it. There is nothing to load, then,
+        // and loading anyway would take the chain back to that block and make it
+        // be validated up again from there -- so all that is left to do is say so
+        // and leave the node running on the chain it has.
+        if (chainstate.m_chain.Contains(*pindex_base)) {
+            LogInfo("[assumeutxo] the block the snapshot is for at height %d is an ancestor of the tip at height %d: there is nothing to load, continuing with the chain the datadir has",
+                    au_data.height, chainstate.m_chain.Height());
+            m_waiting_for_snapshot_load = false;
+            return {};
+        }
+        if (chainstate.m_chain.Height() > 0 && chainstate.m_chain.Height() < au_data.height) {
+            return util::Error{Untranslated(strprintf("%s has a chain to height %d, below the block at height %d that the snapshot is for: delete the chainstate and start again",
+                                                      fs::PathToString(chainstate.StoragePath()), chainstate.m_chain.Height(), au_data.height))};
+        }
+        if (chainstate.m_chain.Height() >= au_data.height && !chainstate.m_chain.Contains(*pindex_base)) {
+            return util::Error{Untranslated(strprintf("%s has a chain to height %d, and the block at height %d that the snapshot is for is not on it",
+                                                      fs::PathToString(chainstate.StoragePath()), chainstate.m_chain.Height(), au_data.height))};
+        }
+
         // The two files are written from the same target index, so a coins file
         // whose metadata ends somewhere else cannot be the set this chain holds.
         AutoFile coins_file{fsbridge::fopen(*txout_path, "rb")};
@@ -5115,16 +5133,16 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
             return util::Error{Untranslated(strprintf("Could not read the metadata of %s: %s",
                                                       fs::PathToString(*txout_path), e.what()))};
         }
-        if (metadata.m_base_blockhash != file->base_blockhash) {
+        if (metadata.m_base_blockhash != au_data.blockhash) {
             // Two hashes say nothing about how far apart the files are. The UTXO
             // set file names its base by hash alone, so the height comes from the
             // index and is only known when the block is one this node has.
             const CBlockIndex* utxo_base{m_blockman.LookupBlockIndex(metadata.m_base_blockhash)};
             return util::Error{Untranslated(strprintf(
-                "%s holds the UTXO set for block %s (height %s), but %s ends at block %s (height %d)",
+                "%s holds the UTXO set for block %s (height %s), where the snapshot is height %d at block %s",
                 fs::PathToString(*txout_path), metadata.m_base_blockhash.ToString(),
                 utxo_base != nullptr ? strprintf("%d", utxo_base->nHeight) : std::string{"unknown"},
-                fs::PathToString(headers_path), file->base_blockhash.ToString(), file->height))};
+                au_data.height, au_data.blockhash.ToString()))};
         }
 
         // The node's own chainstate, from the coins the entry commits to, and no
@@ -5133,7 +5151,7 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
         // failure here leaves nothing published, which is why the index is not
         // written until after the set is.
         if (auto written{node::WritePrunedChainstate(m_options.datadir, coins_file, metadata.m_coins_count,
-                                                     metadata.m_base_blockhash, entry->height, *entry, m_interrupt)};
+                                                     metadata.m_base_blockhash, au_data.height, au_data, m_interrupt)};
             !written) {
             return util::Error{util::ErrorString(written)};
         }
@@ -5196,7 +5214,7 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
         m_waiting_for_snapshot_load = false;
 
         LogInfo("[assumeutxo] %s: the UTXO set is the chainstate, the tip at height %d",
-                fs::PathToString(*txout_path), entry->height);
+                fs::PathToString(*txout_path), au_data.height);
     }
 
     // Nothing reaches the disk until every check has passed.

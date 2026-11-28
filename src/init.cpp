@@ -544,8 +544,8 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
             "(default: 0 = disable pruning blocks, 1 = allow manual pruning via RPC, >=%u = automatically prune block files to stay under the specified target size in MiB)", MIN_DISK_SPACE_FOR_BLOCK_FILES / 1_MiB), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-reindex", "If enabled, wipe chain state and block index, and rebuild them from blk*.dat files on disk. Also wipe and rebuild other optional indexes that are active. If an assumeutxo snapshot was loaded, its chainstate will be wiped as well. The snapshot can then be reloaded via RPC.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-reindex-chainstate", "If enabled, wipe chain state, and rebuild it from blk*.dat files on disk. If an assumeutxo snapshot was loaded, its chainstate will be wiped as well. The snapshot can then be reloaded via RPC.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-assumeutxo", "Load the header chain in -auheaders, and the UTXO set in -autxout, into the block index and the node's own chainstate, then run on them. The chain has to be the one an assumeutxo entry in chainparams commits to, and the load is for a chainstate with nothing connected, so it is a datadir a node has not run on.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-auheaders=<file>", "The header chain to load with -assumeutxo: genesis to an assumeutxo base block, in the chunks its commitment is taken over, as dumptxoutset writes it with headers_only=1. Needs -assumeutxo.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-assumeutxo", "Load the header chain in -auheaders, and the UTXO set in -autxout, into the block index and the node's own chainstate, then run on them. The value is the height of the snapshot to load: no value, or 1, is the highest height the chain commits to, and any other value has to be a height an assumeutxo entry in chainparams commits to. The chainstate the load replaces has to have nothing connected, so the datadir has to be one a node has not run on.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-auheaders=<file>", "The header chain to load with -assumeutxo: genesis to the block of the snapshot -assumeutxo selected, in the chunks its commitment is taken over, as dumptxoutset writes it with headers_only=1. Needs -assumeutxo.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-autxout=<file>", "The UTXO set to load into the node's own chainstate with -assumeutxo: the file dumptxoutset writes. Needs -assumeutxo and -prune, since the chainstate has no block data and the blocks it covers read as pruned.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-settings=<file>", strprintf("Specify path to dynamic settings data file. Can be disabled with -nosettings. File is written at runtime and not meant to be edited by users (use %s instead for custom settings). Relative paths will be prefixed by datadir location. (default: %s)", BITCOIN_CONF_FILENAME, BITCOIN_SETTINGS_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #if HAVE_SYSTEM
@@ -950,6 +950,37 @@ bool AppInitBasicSetup(const ArgsManager& args, std::atomic<int>& exit_status)
     return true;
 }
 
+/** What -assumeutxo asked for: nothing, the highest snapshot, or one by height. */
+struct AssumeutxoOption {
+    //! The option is on, so the node waits for a snapshot to be loaded either way.
+    bool asked{false};
+    //! The height asked for, or nothing for the highest snapshot the chain commits to.
+    std::optional<int> height;
+};
+
+/**
+ * -assumeutxo takes the height of the snapshot to load, and two ways of asking
+ * for the highest one: a bare flag, which is stored as 1, and an explicit 1. No
+ * chain commits to a snapshot at height 1, so that value is free for this;
+ * anything else has to be a height. 0 or false is the option off, as it is for
+ * the other boolean options.
+ */
+static util::Result<AssumeutxoOption> ParseAssumeutxoOption(const ArgsManager& args)
+{
+    if (!args.IsArgSet("-assumeutxo")) return AssumeutxoOption{};
+    const std::string asked{args.GetArg("-assumeutxo", "")};
+    if (asked.empty() || asked == "1" || asked == "true") return AssumeutxoOption{true, std::nullopt};
+    if (asked == "0" || asked == "false") return AssumeutxoOption{};
+
+    // Anything else is a height, and has to be all of one: ToIntegral() takes
+    // the whole string or nothing, so 935000 is a height and 9350000x is a
+    // mistake in the options rather than a height.
+    if (const auto height{ToIntegral<int>(asked)}; height && *height > 0) {
+        return AssumeutxoOption{true, *height};
+    }
+    return util::Error{Untranslated(strprintf("-assumeutxo=%s is not a snapshot height, and not 1 for the highest", asked))};
+}
+
 bool AppInitParameterInteraction(const ArgsManager& args)
 {
     const CChainParams& chainparams = Params();
@@ -1042,12 +1073,16 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         }
     }
 
-    // -assumeutxo builds a datadir out of files, so the files have to be named:
-    // half of a load is not a state anything else reads. Saying so here means the
-    // error comes before the datadir is touched rather than out of the load.
+    // -assumeutxo builds a datadir out of files, so the files have to be named,
+    // and what they hold has to be a snapshot the chain commits to: half of a
+    // load is not a state anything else reads, and a snapshot the chain knows
+    // nothing about is not one to hand a node. Saying so here means the error
+    // comes before the datadir is touched rather than out of the load.
+    const auto au_option{ParseAssumeutxoOption(args)};
+    if (!au_option) return InitError(util::ErrorString(au_option));
     const bool au_headers{args.IsArgSet("-auheaders")};
     const bool au_txout{args.IsArgSet("-autxout")};
-    if (args.GetBoolArg("-assumeutxo", false)) {
+    if (au_option->asked) {
         if (!au_headers) return InitError(_("-assumeutxo needs -auheaders."));
         // -autxout leaves a chainstate whose blocks have no data, and the import
         // marks them pruned so they are not read as missing. A node refuses to
@@ -1055,6 +1090,26 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         // -prune would only fail on the next start; say so now instead.
         if (au_txout && args.GetIntArg("-prune", 0) <= 0) {
             return InitError(_("-autxout needs -prune: the chainstate it writes has no block data, so the blocks it covers read as pruned."));
+        }
+        // The snapshot the options picked is the one the files have to be, so
+        // the chain has to commit to it. The load asks chainparams the same
+        // question again, where it runs.
+        const std::optional<AssumeutxoData> snapshot{au_option->height ? chainparams.AssumeutxoForHeight(*au_option->height) : chainparams.HighestAssumeutxo()};
+        if (!snapshot) {
+            if (!au_option->height) {
+                return InitError(Untranslated(strprintf("-assumeutxo: %s has no snapshots to load", args.GetChainTypeString())));
+            }
+            const std::string heights{util::Join(chainparams.GetAvailableSnapshotHeights(), ", ",
+                                                 [](const auto& h) { return util::ToString(h); })};
+            return InitError(Untranslated(strprintf("-assumeutxo: %s has no snapshot at height %d; its snapshots are at %s",
+                                                    args.GetChainTypeString(), *au_option->height, heights)));
+        }
+        // An entry with no header commitment is one no header file can be held
+        // against, and the transaction counts the file carries are what the
+        // commitment is for.
+        if (snapshot->hash_headers.IsNull()) {
+            return InitError(Untranslated(strprintf("-assumeutxo: the snapshot at height %d has no header commitment, so a header file cannot be checked against it",
+                                                    snapshot->height)));
         }
     } else if (au_headers || au_txout) {
         return InitError(_("-auheaders and -autxout only mean something with -assumeutxo."));
@@ -1453,12 +1508,15 @@ static ChainstateLoadResult InitAndLoadChainstate(
     // -assumeutxo hands this datadir its chain, so until the load has done so
     // the node must not build one: no block is downloaded or connected while
     // this is set. The load clears it once the UTXO set has landed.
+    const auto assumeutxo{ParseAssumeutxoOption(args)};
+    Assert(assumeutxo); // no error can happen, already checked in AppInitParameterInteraction
+
     ChainstateManager::Options chainman_opts{
         .chainparams = chainparams,
         .datadir = args.GetDataDirNet(),
         .notifications = *node.notifications,
         .signals = node.validation_signals.get(),
-        .initialize_from_snapshot = args.GetBoolArg("-assumeutxo", false),
+        .initialize_from_snapshot = assumeutxo->asked,
     };
     Assert(ApplyArgsManOptions(args, chainman_opts)); // no error can happen, already checked in AppInitParameterInteraction
 
@@ -1546,14 +1604,18 @@ static ChainstateLoadResult InitAndLoadChainstate(
             // index, and the UTXO set, if one was given, into that chainstate in
             // place. Nothing else holds it yet, which is what makes replacing it
             // safe, so this has to stay before the components that would.
-            if (args.GetBoolArg("-assumeutxo", false)) {
+            if (assumeutxo->asked) {
                 LOCK(::cs_main);
                 const fs::path headers_file{fs::u8path(args.GetArg("-auheaders", ""))};
                 std::optional<fs::path> txout_file;
                 if (const std::string txout{args.GetArg("-autxout", "")}; !txout.empty()) {
                     txout_file = fs::u8path(txout);
                 }
-                if (auto res{chainman.LoadAssumeutxoFromFiles(headers_file, txout_file, options.coins_error_cb)}; !res) {
+                // What the files have to be, asked of chainparams again: the
+                // height the options named, or the highest the chain commits to.
+                const std::optional<AssumeutxoData> snapshot{assumeutxo->height ? chainparams.AssumeutxoForHeight(*assumeutxo->height) : chainparams.HighestAssumeutxo()};
+                Assert(snapshot); // resolved when the options were checked
+                if (auto res{chainman.LoadAssumeutxoFromFiles(headers_file, txout_file, *snapshot, options.coins_error_cb)}; !res) {
                     // What the load was handed is wrong, not what the node holds,
                     // so a rebuild is not the fix: FAILURE_FATAL is the status
                     // that says so, and the caller reports the message without
@@ -2002,11 +2064,24 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         kernel_cache_sizes,
         args);
     if (status == ChainstateLoadStatus::FAILURE && !do_reindex && !ShutdownRequested(node)) {
+        const std::string recover{args.GetIntArg("-prune", 0) ? "Please restart with -reindex to recover." : "Please restart with -reindex or -reindex-chainstate to recover."};
+        // A datadir -assumeutxo is building is one the node can be started on
+        // again: what it holds is written beside the names the node uses and
+        // renamed into place, so a failure here is a datadir rather than a chain
+        // to rebuild, and restarting is the recovery. Saying that is the option's
+        // business rather than the load's, which reports its own failures: what
+        // it was handed is wrong, not what the node holds.
+        const auto assumeutxo{ParseAssumeutxoOption(args)};
+        Assert(assumeutxo); // no error can happen, already checked in AppInitParameterInteraction
+        if (assumeutxo->asked) {
+            uiInterface.ThreadSafeMessageBox(error + Untranslated(".\n" + recover), CClientUIInterface::MSG_ERROR);
+            return false;
+        }
         // suggest a reindex
         bool do_retry{HasTestOption(args, "reindex_after_failure_noninteractive_yes") ||
             uiInterface.ThreadSafeQuestion(
             error + Untranslated(".\n\n") + _("Do you want to rebuild the databases now?"),
-            error.original + (args.GetIntArg("-prune", 0) ? ".\nPlease restart with -reindex to recover." : ".\nPlease restart with -reindex or -reindex-chainstate to recover."),
+            error.original + ".\n" + recover,
             CClientUIInterface::MSG_ERROR | CClientUIInterface::BTN_ABORT)};
         if (!do_retry) {
             return false;

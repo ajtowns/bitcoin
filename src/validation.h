@@ -1355,16 +1355,22 @@ public:
      * Load an assumeutxo chain from the files a node's datadir was given, the
      * startup import behind -assumeutxo.
      *
+     * `au_data` is the snapshot being loaded, the one -assumeutxo picked by
+     * height: the files have to be that snapshot's, and the header file is
+     * checked against the entry's block, header commitment and transaction
+     * count before any of it goes into the index. That commitment is what makes
+     * the per-header transaction counts in the file trustworthy: the fold is
+     * what they add up to.
+     *
      * Meant to run once the chainstates are loaded and before anything else has
      * started, so the chainstate it replaces is one nothing has connected a
      * block to. Every header in the header file goes through the accept path, so
      * its proof of work, difficulty, timestamp and linkage are checked as they
-     * are for a peer's headers; and the file has to end at a block an assumeutxo
-     * chainparams entry commits to, and fold to that entry's header hash and
-     * transaction count, before any of it is written. Nothing checks a
-     * transaction, since there are none to check: the commitment is what the
-     * header chain is checked against, the way the UTXO set's own hash is what
-     * the coins are.
+     * are for a peer's headers; and the file has to end at the entry's block and
+     * fold to that entry's header hash and transaction count, before any of it
+     * is written. Nothing checks a transaction, since there are none to check:
+     * the commitment is what the header chain is checked against, the way the
+     * UTXO set's own hash is what the coins are.
      *
      * With `txout_path` the UTXO set becomes the node's own chainstate: the
      * coins are written beside the chainstate directory and renamed over it, and
@@ -1380,6 +1386,7 @@ public:
      */
     util::Result<void> LoadAssumeutxoFromFiles(const fs::path& headers_path,
                                                const std::optional<fs::path>& txout_path,
+                                               const AssumeutxoData& au_data,
                                                const std::function<void()>& coins_error_cb)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 

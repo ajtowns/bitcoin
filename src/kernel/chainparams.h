@@ -132,6 +132,15 @@ public:
     {
         return FindFirst(m_assumeutxo_data, [&](const auto& d) { return d.blockhash == blockhash; });
     }
+    /** The snapshot the chain commits to at the highest height, if it commits to any. */
+    std::optional<AssumeutxoData> HighestAssumeutxo() const
+    {
+        std::optional<AssumeutxoData> highest;
+        for (const AssumeutxoData& data : m_assumeutxo_data) {
+            if (!highest || data.height > highest->height) highest = data;
+        }
+        return highest;
+    }
 
     const ChainTxData& TxData() const { return chainTxData; }
 
