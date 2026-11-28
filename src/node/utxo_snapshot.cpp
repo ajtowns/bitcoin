@@ -327,19 +327,10 @@ util::Result<void> WritePrunedChainstate(const fs::path& datadir, AutoFile& coin
                                          int base_height, const AssumeutxoData& au_data,
                                          const util::SignalInterrupt& interrupt)
 {
-    const fs::path chainstate_dir{datadir / fs::u8path("chainstate")};
-    const fs::path building_dir{fs::u8path(fs::PathToString(chainstate_dir) + ".new")};
+    const fs::path building_dir{fs::u8path(fs::PathToString(datadir / fs::u8path("chainstate")) + ".new")};
 
-    // One chainstate, and it is the node's own: a directory already there is
-    // either an active chainstate or something else's, and coins written into it
-    // would end up in the set along with whatever it holds. The option is for a
-    // datadir with no chainstate at all.
-    if (fs::exists(chainstate_dir)) {
-        return util::Error{Untranslated(strprintf("Chainstate directory %s already exists; -assumeutxo is for a datadir with none",
-                                                  fs::PathToString(chainstate_dir)))};
-    }
-    // Left behind by a run interrupted before the rename. Nothing else looks at
-    // this name.
+    // Left behind by a run interrupted before it was published. Nothing else
+    // looks at this name.
     fs::remove_all(building_dir);
 
     {
@@ -363,9 +354,19 @@ util::Result<void> WritePrunedChainstate(const fs::path& datadir, AutoFile& coin
         fs::remove_all(building_dir);
         return util::Error{Untranslated(strprintf("Could not sync %s", fs::PathToString(building_dir)))};
     }
+    return {};
+}
+
+util::Result<void> PublishPrunedChainstate(const fs::path& datadir)
+{
+    const fs::path chainstate_dir{datadir / fs::u8path("chainstate")};
+    const fs::path building_dir{fs::u8path(fs::PathToString(chainstate_dir) + ".new")};
+
     // The rename is what publishes it: until it happens nothing has the name a
-    // node looks for, so a failure leaves the datadir as it was.
+    // node looks for. What was there has been closed by the caller and holds a
+    // chainstate the load is replacing, so it goes first.
     try {
+        fs::remove_all(chainstate_dir);
         DirectoryCommit(building_dir);
         fs::rename(building_dir, chainstate_dir);
         DirectoryCommit(datadir);

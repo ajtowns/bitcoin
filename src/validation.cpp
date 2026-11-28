@@ -5026,37 +5026,28 @@ bool ChainstateManager::LoadBlockIndex()
 }
 
 util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& headers_path,
-                                                              const std::optional<fs::path>& txout_path)
+                                                              const std::optional<fs::path>& txout_path,
+                                                              const std::function<void()>& coins_error_cb)
 {
     AssertLockHeld(cs_main);
 
-    // The datadir this runs on is one no node has started on, which is what the
-    // option is for, and an index that already holds genesis stops a start from
-    // writing genesis's block: with no block there is nothing to connect, so the
-    // chainstate has no tip and the node waits for a genesis it will never see.
-    // Doing it here, before any header goes in, leaves the datadir the way a
-    // first start would: genesis in the index, its block on disk.
-    if (!LoadGenesisBlock()) {
-        return util::Error{Untranslated("Could not write the genesis block")};
+    // What the UTXO set replaces is the chainstate the node runs on, so the load
+    // is for one that has nothing connected: a chainstate with a block connected
+    // holds coins the snapshot does not, and the datadir is one a node has
+    // already run on. A chainstate that has just been loaded has no tip.
+    Chainstate& chainstate{CurrentChainstate()};
+    if (chainstate.m_chain.Height() > 0) {
+        return util::Error{Untranslated(strprintf("%s has a chain to height %d; -assumeutxo loads into a chainstate with nothing connected",
+                                                  fs::PathToString(chainstate.StoragePath()), chainstate.m_chain.Height()))};
     }
 
-    // The headers go in as they are read, and what the file folds to is known
-    // only when it ends, so a file that turns out not to be the committed chain
-    // has its headers in the index by then. None of that reaches the disk until
-    // the checks below pass, though, so the datadir is the same either way; what
-    // a failed load leaves behind is an index in memory that goes with the
-    // process.
-    BlockValidationState state;
-    const auto file{node::ReadHeaderFile(headers_path, [&](int height, const CBlockHeader& header, uint64_t) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> util::Result<void> {
+    // What the file folds to is known only when it has been read, and the checks
+    // below are about the whole of it, so this read accepts nothing: a file that
+    // turns out not to be the chain an entry commits to must not leave its
+    // headers in the index, which the shutdown that follows a refused load would
+    // write out. The headers go in once the file has been checked instead.
+    const auto file{node::ReadHeaderFile(headers_path, [](int, const CBlockHeader&, uint64_t) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> util::Result<void> {
         AssertLockHeld(::cs_main);
-        // min_pow_checked is true: the file is one the operator asked for, so
-        // the question that flag stands for — is this chain worth the
-        // proof-of-work work — has been answered by naming it, and what the
-        // accept path checks is not what the commitment is for.
-        if (!AcceptBlockHeader(header, state, /*ppindex=*/nullptr, /*min_pow_checked=*/true)) {
-            return util::Error{Untranslated(strprintf("%s: the header at height %d was rejected: %s",
-                                                      fs::PathToString(headers_path), height, state.ToString()))};
-        }
         return {};
     })};
     if (!file) return util::Error{util::ErrorString(file)};
@@ -5084,6 +5075,29 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
         return util::Error{Untranslated(strprintf("%s holds %d transactions to height %d, where chainparams has %d",
                                                   fs::PathToString(headers_path), file->commitment.tx_count,
                                                   entry->height, entry->m_chain_tx_count))};
+    }
+
+    // The headers go in now, through the accept path. The file is read a second
+    // time here: the checks above were made against the first read, so the two
+    // have to agree about what they hold.
+    BlockValidationState state;
+    const auto accepted{node::ReadHeaderFile(headers_path, [&](int height, const CBlockHeader& header, uint64_t) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> util::Result<void> {
+        AssertLockHeld(::cs_main);
+        // min_pow_checked is true: the file is one the operator asked for, so
+        // the question that flag stands for — is this chain worth the
+        // proof-of-work work — has been answered by naming it, and what the
+        // accept path checks is not what the commitment is for.
+        if (!AcceptBlockHeader(header, state, /*ppindex=*/nullptr, /*min_pow_checked=*/true)) {
+            return util::Error{Untranslated(strprintf("%s: the header at height %d was rejected: %s",
+                                                      fs::PathToString(headers_path), height, state.ToString()))};
+        }
+        return {};
+    })};
+    if (!accepted) return util::Error{util::ErrorString(accepted)};
+    if (accepted->commitment.hash != file->commitment.hash) {
+        return util::Error{Untranslated(strprintf("%s changed while it was being read: it folded to %s, and now folds to %s",
+                                                  fs::PathToString(headers_path),
+                                                  file->commitment.hash.ToString(), accepted->commitment.hash.ToString()))};
     }
 
     if (txout_path) {
@@ -5116,8 +5130,8 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
         // The node's own chainstate, from the coins the entry commits to, and no
         // base blockhash file: not a snapshot chainstate, the chainstate a node
         // that had downloaded, validated and pruned the chain would have. A
-        // failure here leaves nothing behind, which is why the index is not
-        // written until after it.
+        // failure here leaves nothing published, which is why the index is not
+        // written until after the set is.
         if (auto written{node::WritePrunedChainstate(m_options.datadir, coins_file, metadata.m_coins_count,
                                                      metadata.m_base_blockhash, entry->height, *entry, m_interrupt)};
             !written) {
@@ -5157,7 +5171,31 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
         m_blockman.m_have_pruned = true;
         m_blockman.m_block_tree_db->WriteFlag("prunedblockfiles", true);
 
-        LogInfo("[assumeutxo] %s: the UTXO set is written as the chainstate, the tip at height %d",
+        // The coins are the node's chainstate now. The chainstate object is the
+        // one the node has been running on, pointed at the database the load
+        // wrote, so what holds a pointer to it keeps working and the whole
+        // switch happens in this one critical section. The loader's error
+        // callback goes with it: it is held by the coins views, which are what
+        // is being replaced.
+        chainstate.ResetCoinsViews();
+        if (auto published{node::PublishPrunedChainstate(m_options.datadir)}; !published) {
+            return util::Error{util::ErrorString(published)};
+        }
+        chainstate.InitCoinsDB(chainstate.m_coinsdb_cache_size_bytes, /*in_memory=*/false, /*should_wipe=*/false);
+        chainstate.InitCoinsCache(chainstate.m_coinstip_cache_size_bytes);
+        chainstate.CoinsErrorCatcher().AddReadErrCallback(coins_error_cb);
+
+        // LoadChainTip() wants the candidate sets empty, and adopts the best
+        // block the coins carry as the tip: the snapshot's base.
+        chainstate.ClearBlockIndexCandidates();
+        if (!chainstate.LoadChainTip()) {
+            return util::Error{Untranslated(strprintf("Could not load the tip the UTXO set ends at (%s) into the chainstate",
+                                                      file->base_blockhash.ToString()))};
+        }
+        chainstate.PopulateBlockIndexCandidates();
+        m_waiting_for_snapshot_load = false;
+
+        LogInfo("[assumeutxo] %s: the UTXO set is the chainstate, the tip at height %d",
                 fs::PathToString(*txout_path), entry->height);
     }
 

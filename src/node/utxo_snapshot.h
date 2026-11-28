@@ -76,9 +76,9 @@ util::Result<void> WriteSnapshotChainstate(const fs::path& datadir, AutoFile& co
 
 //! Build the node's own chainstate database under `datadir` from a snapshot's
 //! coins, as though the node had downloaded, validated and pruned every block up
-//! to `base_blockhash`. The directory is written beside the name the node looks
-//! for and renamed into place, so a failure leaves no chainstate behind; one
-//! that is already there is refused rather than written into.
+//! to `base_blockhash`. The database is built beside the name the node looks for
+//! and synced, and is not at that name until PublishPrunedChainstate() puts it
+//! there, so a failure here leaves no chainstate behind.
 //!
 //! Unlike WriteSnapshotChainstate() this writes a plain `chainstate/` and not a
 //! snapshot one: no base blockhash file, no separate directory, no
@@ -88,6 +88,11 @@ util::Result<void> WritePrunedChainstate(const fs::path& datadir, AutoFile& coin
                                          uint64_t coins_expected, const uint256& base_blockhash,
                                          int base_height, const AssumeutxoData& au_data,
                                          const util::SignalInterrupt& interrupt);
+
+//! Rename the database WritePrunedChainstate() built over the node's
+//! `chainstate/`, replacing what is there. The chainstate that was reading that
+//! directory has to have been pointed somewhere else first.
+util::Result<void> PublishPrunedChainstate(const fs::path& datadir);
 
 } // namespace node
 

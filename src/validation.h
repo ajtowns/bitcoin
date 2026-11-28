@@ -1355,28 +1355,32 @@ public:
      * Load an assumeutxo chain from the files a node's datadir was given, the
      * startup import behind -assumeutxo.
      *
-     * Meant to run before the chainstates are loaded, when the block index is
-     * available and the coins database is not. Every header in the header file
-     * goes through the accept path, so its proof of work, difficulty, timestamp
-     * and linkage are checked as they are for a peer's headers; and the file has
-     * to end at a block an assumeutxo chainparams entry commits to, and fold to
-     * that entry's header hash and transaction count, before any of it is
-     * written. Nothing checks a transaction, since there are none to check: the
-     * commitment is what the header chain is checked against, the way the UTXO
-     * set's own hash is what the coins are.
+     * Meant to run once the chainstates are loaded and before anything else has
+     * started, so the chainstate it replaces is one nothing has connected a
+     * block to. Every header in the header file goes through the accept path, so
+     * its proof of work, difficulty, timestamp and linkage are checked as they
+     * are for a peer's headers; and the file has to end at a block an assumeutxo
+     * chainparams entry commits to, and fold to that entry's header hash and
+     * transaction count, before any of it is written. Nothing checks a
+     * transaction, since there are none to check: the commitment is what the
+     * header chain is checked against, the way the UTXO set's own hash is what
+     * the coins are.
      *
-     * With `txout_path` the UTXO set is written as well: the node's own
-     * chainstate, built from the coins the entry commits to, and an index whose
-     * blocks carry the transaction counts the file gives, as a chain that had
-     * been downloaded and validated would. There is no block data, so the blocks
-     * read as pruned, and the node has to be in prune mode for that to be read
-     * back. Without it the header chain goes into the index and nothing else:
-     * the state a node is in when it has synchronised headers and no blocks.
-     * Headers it already has are left alone, so reading the same files again
-     * does nothing.
+     * With `txout_path` the UTXO set becomes the node's own chainstate: the
+     * coins are written beside the chainstate directory and renamed over it, and
+     * the chainstate that held it is pointed at the new database in place, so
+     * what holds a pointer to that chainstate keeps working. Its tip is then the
+     * base of the snapshot, and the index carries the transaction counts the
+     * file gives, as a chain that had been downloaded and validated would. There
+     * is no block data, so the blocks read as pruned, and the node has to be in
+     * prune mode for that to be read back. Without it the header chain goes into
+     * the index and nothing else: the state a node is in when it has
+     * synchronised headers and no blocks. Headers it already has are left alone,
+     * so reading the same files again does nothing.
      */
     util::Result<void> LoadAssumeutxoFromFiles(const fs::path& headers_path,
-                                               const std::optional<fs::path>& txout_path)
+                                               const std::optional<fs::path>& txout_path,
+                                               const std::function<void()>& coins_error_cb)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     //! Add new chainstate.

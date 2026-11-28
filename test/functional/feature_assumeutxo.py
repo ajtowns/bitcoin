@@ -20,10 +20,12 @@ from test_framework.compressor import (
     compress_amount,
 )
 from test_framework.messages import (
+    CBlock,
     CBlockHeader,
     from_hex,
     MAGIC_BYTES,
     MAX_MONEY,
+    msg_block,
     msg_headers,
     ser_varint,
     tx_from_hex,
@@ -849,9 +851,10 @@ class AssumeutxoTest(BitcoinTestFramework):
         """-assumeutxo loads the two files a node's datadir would otherwise build
         by downloading: -auheaders puts the header chain in the block index, and
         -autxout the UTXO set in the node's own chainstate, both held against the
-        assumeutxo commitment in chainparams first. The run then stops, and the
-        restart is a node that has the chain to the snapshot's base and nothing
-        below it left to download."""
+        assumeutxo commitment in chainparams first. The node then runs on what was
+        loaded, in the same run: with only the header chain it has nothing
+        connected and waits for the UTXO set, and with the UTXO set that becomes
+        its chainstate, with the snapshot's base as its tip."""
         self.log.info("Testing loading a header chain file at startup")
 
         loaded = self.nodes[3]
@@ -877,26 +880,9 @@ class AssumeutxoTest(BitcoinTestFramework):
             expected_msg="Error: -autxout needs -prune:",
             match=ErrorMatch.PARTIAL_REGEX)
 
-        loaded.start(["-assumeutxo", f"-auheaders={headers_file}"])
-        # The run does its work and stops rather than starting the node: it exits
-        # cleanly, having done what it was asked to.
-        loaded.wait_until_stopped()
-        self.start_node(3)
-        loaded.assert_debug_log([b"the header chain is loaded"])
-
-        # The node has the headers and nothing else: no block data to go with
-        # them, and a chainstate at genesis.
-        assert_equal(loaded.getblockchaininfo()["headers"], SNAPSHOT_BASE_HEIGHT)
-        assert_equal(loaded.getblockchaininfo()["blocks"], 0)
-        assert_equal(loaded.getbestblockhash(), miner.getblockhash(0))
-        # The loaded chain is the tip of the block index and has no data; the
-        # active chain is still genesis, since the load brings no coins.
-        loaded_tips = [tip for tip in loaded.getchaintips() if tip["height"] == SNAPSHOT_BASE_HEIGHT]
-        assert_equal(len(loaded_tips), 1)
-        assert_equal(loaded_tips[0]["hash"], headers_base)
-        assert_equal(loaded_tips[0]["status"], "headers-only")
-        tips = loaded.getchaintips()
-
+        # A file that is not the chain the entry commits to is refused, and the
+        # index is left as it was: nothing is accepted until the whole of the file
+        # has been checked.
         self.log.info("Checking a file the commitment does not cover is refused and changes nothing")
         # A count after the genesis record: the commitment covers it and no
         # header does, so the file folds to something else while every header in
@@ -905,7 +891,6 @@ class AssumeutxoTest(BitcoinTestFramework):
         altered[80] = 0x02
         not_the_chain = headers_file.with_name("not-the-chain.dat")
         not_the_chain.write_bytes(altered)
-        self.stop_node(3)
         loaded.assert_start_raises_init_error(
             extra_args=["-assumeutxo", f"-auheaders={not_the_chain}"],
             expected_msg=f"is not the chain committed to at height {SNAPSHOT_BASE_HEIGHT}",
@@ -920,33 +905,37 @@ class AssumeutxoTest(BitcoinTestFramework):
             expected_msg="bytes where a record belongs",
             match=ErrorMatch.PARTIAL_REGEX)
 
-        # Neither of those got as far as writing the index, so the node is
-        # exactly as the load left it.
+        # Neither of those got as far as the index, and neither wrote one either,
+        # so a start on the datadir the load was given is a node at genesis.
         self.start_node(3)
+        assert_equal(loaded.getblockchaininfo()["headers"], 0)
+        assert_equal(loaded.getblockchaininfo()["blocks"], 0)
+        self.stop_node(3)
+
+        # The header chain on its own leaves nothing to cut over, so the run
+        # leaves the node waiting for it: the headers are in the index, nothing is
+        # connected, and the node runs rather than stopping.
+        self.start_node(3, extra_args=["-assumeutxo", f"-auheaders={headers_file}"])
+
+        # The node has the headers and nothing else: no block data to go with
+        # them, and a chainstate at genesis.
         assert_equal(loaded.getblockchaininfo()["headers"], SNAPSHOT_BASE_HEIGHT)
         assert_equal(loaded.getblockchaininfo()["blocks"], 0)
-        assert_equal(loaded.getchaintips(), tips)
+        assert_equal(loaded.getbestblockhash(), miner.getblockhash(0))
+        # The loaded chain is the tip of the block index and has no data; the
+        # active chain is still genesis, since the load brings no coins.
+        loaded_tips = [tip for tip in loaded.getchaintips() if tip["height"] == SNAPSHOT_BASE_HEIGHT]
+        assert_equal(len(loaded_tips), 1)
+        assert_equal(loaded_tips[0]["hash"], headers_base)
+        assert_equal(loaded_tips[0]["status"], "headers-only")
 
-        # The UTXO half. What it writes is the node's own chainstate, so a datadir
-        # that already has one is refused rather than written into. The whole of
-        # stderr is that refusal: a load that was refused is not a database to
-        # build again, so there is no reindex to suggest and no second line.
-        self.stop_node(3)
-        loaded.assert_start_raises_init_error(
-            extra_args=["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={utxo_dump['path']}", "-prune=1"],
-            expected_msg=f"Error: Loading with -assumeutxo failed: Chainstate directory {loaded.chain_path / 'chainstate'} already exists; -assumeutxo is for a datadir with none",
-            match=ErrorMatch.FULL_TEXT)
-
+        # The UTXO half replaces the chainstate the node runs on, so what it can
+        # replace is a chainstate with nothing connected. The one the loads above
+        # left is at genesis, which is where a fresh start leaves one too, so this
+        # goes through, and the coins become the node's own chainstate.
         self.log.info("Testing loading a UTXO set file as the node's own chainstate")
-        # The run above wrote the index, so the coins half needs a datadir with
-        # nothing in it.
-        self.cleanup_folder(loaded.chain_path)
-        loaded.start(["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={utxo_dump['path']}", "-prune=1"])
-        loaded.wait_until_stopped()
-        # Not the options that loaded it: what the datadir now holds needs prune
-        # mode to be read.
-        self.start_node(3, extra_args=["-prune=1"])
-        loaded.assert_debug_log([b"the header chain and the UTXO set are loaded"])
+        self.stop_node(3)
+        self.start_node(3, extra_args=["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={utxo_dump['path']}", "-prune=1"])
 
         # One chainstate, the node's own, at the snapshot's base: a node that had
         # downloaded, validated and pruned everything below it looks like this.
@@ -963,8 +952,18 @@ class AssumeutxoTest(BitcoinTestFramework):
         # for this height is the hash the loaded chainstate has to have.
         assert_equal(loaded.gettxoutsetinfo()["hash_serialized_3"], utxo_dump["txoutset_hash"])
 
-        self.log.info("Checking a UTXO set file for another height is refused and changes nothing")
+        # That chainstate now has the snapshot's chain, so the datadir is one the
+        # node has run on and the load is refused rather than cut over. The whole
+        # of stderr is the refusal: a load that was refused is not a database to
+        # build again, so there is no reindex to suggest and no second line.
+        self.log.info("Checking a second load into a datadir the node has run on is refused")
         self.stop_node(3)
+        loaded.assert_start_raises_init_error(
+            extra_args=["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={utxo_dump['path']}", "-prune=1"],
+            expected_msg=f"Error: Loading with -assumeutxo failed: .+ has a chain to height {SNAPSHOT_BASE_HEIGHT}; -assumeutxo loads into a chainstate with nothing connected",
+            match=ErrorMatch.PARTIAL_REGEX)
+
+        self.log.info("Checking a UTXO set file for another height is refused and changes nothing")
         self.cleanup_folder(loaded.chain_path)
         loaded.assert_start_raises_init_error(
             extra_args=["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={other_height['path']}", "-prune=1"],
@@ -972,13 +971,47 @@ class AssumeutxoTest(BitcoinTestFramework):
             # carries them: 298 for the set, 299 for where the header file ends.
             expected_msg=r"holds the UTXO set for block .+ \(height 298\), but .+ ends at block .+ \(height 299\)",
             match=ErrorMatch.PARTIAL_REGEX)
-        # Nothing was published and the index was not written either: the two
-        # files are one load, so a start with neither is a node at genesis.
-        assert_equal((loaded.chain_path / "chainstate").exists(), False)
+        # The set was never written, and the load publishes nothing of a file it
+        # refuses: what the datadir has is the header chain the entry commits to,
+        # which is what loading that file on its own leaves.
         assert_equal((loaded.chain_path / "chainstate.new").exists(), False)
         self.start_node(3)
         assert_equal(loaded.getblockchaininfo()["blocks"], 0)
-        assert_equal(loaded.getblockchaininfo()["headers"], 0)
+        assert_equal(loaded.getblockchaininfo()["headers"], SNAPSHOT_BASE_HEIGHT)
+        loaded_tips = [tip for tip in loaded.getchaintips() if tip["hash"] == headers_base]
+        assert_equal([tip["status"] for tip in loaded_tips], ["headers-only"])
+        self.stop_node(3)
+
+        # While the node is waiting for the chainstate, a peer with a chain does
+        # not get blocks pulled from it: what it will run on is the UTXO set it is
+        # waiting for, not a chain built from blocks. Headers are not blocks.
+        self.log.info("Checking that no block is downloaded while the node waits")
+        self.cleanup_folder(loaded.chain_path)
+        self.start_node(3, extra_args=["-assumeutxo", f"-auheaders={headers_file}"])
+        self.connect_nodes(0, 3)
+        self.wait_until(lambda: loaded.getblockchaininfo()["headers"] == miner.getblockchaininfo()["headers"])
+        ensure_for(duration=3, f=lambda: loaded.getblockchaininfo()["blocks"] == 0)
+        assert_equal(loaded.getbestblockhash(), miner.getblockhash(0))
+
+        # A block it is handed while it waits is dropped with it: the node says so
+        # in its log and never reads the block, so it has no data for it.
+        base_block = miner.getblock(headers_base, 0)
+        peer = loaded.add_p2p_connection(P2PInterface())
+        with loaded.assert_debug_log(["Unexpected block message received from peer"], unexpected_msgs=["received block"], timeout=10):
+            peer.send_without_ping(msg_block(from_hex(CBlock(), base_block)))
+        assert_raises_rpc_error(-1, "Block not available", loaded.getblock, headers_base, 0)
+        loaded.disconnect_p2ps()
+        self.stop_node(3)
+
+        # The set it was waiting for arrives, and the flag goes with the load: the
+        # same block is read now rather than dropped, so the node goes on to build
+        # its chain from blocks on top of the snapshot's base.
+        self.start_node(3, extra_args=["-assumeutxo", f"-auheaders={headers_file}", f"-autxout={utxo_dump['path']}", "-prune=1"])
+        assert_equal(loaded.getblockchaininfo()["blocks"], SNAPSHOT_BASE_HEIGHT)
+        peer = loaded.add_p2p_connection(P2PInterface())
+        with loaded.assert_debug_log(["received block"], unexpected_msgs=["Unexpected block message received from peer"], timeout=10):
+            peer.send_without_ping(msg_block(from_hex(CBlock(), base_block)))
+        loaded.disconnect_p2ps()
         self.stop_node(3)
 
 @dataclass
