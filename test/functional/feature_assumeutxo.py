@@ -1058,6 +1058,20 @@ class AssumeutxoTest(BitcoinTestFramework):
         ensure_for(duration=3, f=lambda: loaded.getblockchaininfo()["blocks"] == 0)
         assert_equal(loaded.getbestblockhash(), miner.getblockhash(0))
 
+        # The mempool file is not read while the node waits: the chainstate is at
+        # genesis, so every transaction in it would be rejected for spending coins
+        # the node does not have yet. The log says so, and the pool is empty.
+        assert "Not loading the mempool while the node waits for its snapshot" in loaded.debug_log_path.read_text()
+        assert_equal(loaded.getmempoolinfo()["size"], 0)
+
+        # rpc works as it does on any node at genesis, except that a block from
+        # outside is not a block this node can use: block 1 builds on genesis, so
+        # without the guard in ProcessNewBlock it would be connected and the chain
+        # would move off genesis before the snapshot has arrived.
+        assert_equal(loaded.submitblock(miner.getblock(miner.getblockhash(1), 0)), "inconclusive")
+        assert_equal(loaded.getblockchaininfo()["blocks"], 0)
+        assert_equal(loaded.getbestblockhash(), miner.getblockhash(0))
+
         # A block it is handed while it waits is dropped with it: the node says so
         # in its log and never reads the block, so it has no data for it.
         base_block = miner.getblock(headers_base, 0)

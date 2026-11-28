@@ -2374,6 +2374,14 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     AssertLockHeld(cs_main);
     assert(pindex);
 
+    // While the node is waiting for a snapshot, genesis is the only block that
+    // is connected: the chain it will run on arrives as the snapshot, or is the
+    // chain the datadir already has, which is left as it is. Every other route a
+    // block could take here is
+    // held off -- the download paths by the flag, the rest by ProcessNewBlock --
+    // so this says that the state holds rather than that it is being held.
+    Assert(!m_chainman.IsWaitingForSnapshot() || pindex->nHeight == 0);
+
     uint256 block_hash{block.GetHash()};
     assert(*pindex->phashBlock == block_hash);
 
@@ -4496,6 +4504,17 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& block, bool force_processing, bool min_pow_checked, bool* new_block)
 {
     AssertLockNotHeld(cs_main);
+
+    // No block from outside is a block this node can use while it is waiting for
+    // its chain to arrive as a snapshot: until then it runs on the chain the
+    // datadir came with, or genesis if it came with none. The download paths
+    // are held off before they get here; this is for the routes that are not,
+    // such as submitblock, the template manager, and a kernel caller.
+    if (IsWaitingForSnapshot()) {
+        LogWarning("Ignoring a block received while the node waits for its snapshot");
+        if (new_block) *new_block = false;
+        return false;
+    }
 
     {
         CBlockIndex *pindex = nullptr;
