@@ -5102,8 +5102,9 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
     if (msg_type == NetMsgType::BLOCK)
     {
-        // Ignore block received while importing
-        if (m_chainman.m_blockman.LoadingBlocks()) {
+        // Ignore block received while importing, or while the chain is waiting to
+        // arrive as a snapshot rather than as blocks.
+        if (m_chainman.m_blockman.LoadingBlocks() || m_chainman.IsWaitingForSnapshot()) {
             LogDebug(BCLog::NET, "Unexpected block message received from peer %d\n", pfrom.GetId());
             return;
         }
@@ -6519,7 +6520,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
         // Message: getdata (blocks)
         //
         std::vector<CInv> vGetData;
-        const bool can_request_blocks_from_peer{current_time >= state.m_block_download_paused_until};
+        const bool can_request_blocks_from_peer{current_time >= state.m_block_download_paused_until && !m_chainman.IsWaitingForSnapshot()};
         if (CanServeBlocks(peer) && can_request_blocks_from_peer && ((sync_blocks_and_headers_from_peer && !IsLimitedPeer(peer)) || !m_chainman.IsInitialBlockDownload()) && state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;

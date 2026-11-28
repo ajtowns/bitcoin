@@ -988,6 +988,15 @@ private:
     SteadyClock::duration GUARDED_BY(::cs_main) time_chainstate{};
     SteadyClock::duration GUARDED_BY(::cs_main) time_post_connect{};
 
+    /**
+     * Whether the node is waiting for a snapshot to be loaded into the
+     * chainstate it will run on, which is what the startup import starts it in.
+     * While it is set no block is downloaded or connected: the chain is the
+     * snapshot's, not one built from blocks. Lock-free, since the network code
+     * reads it, the same way it reads the IBD status.
+     */
+    std::atomic_bool m_waiting_for_snapshot_load{false};
+
 protected:
     CBlockIndex* m_best_invalid GUARDED_BY(::cs_main){nullptr};
 
@@ -1198,6 +1207,9 @@ public:
 
     /** Check whether we are doing an initial block download (synchronizing from disk or network) */
     bool IsInitialBlockDownload() const noexcept;
+
+    /** Whether the node is waiting for a snapshot to be loaded into the chainstate it will run on. */
+    bool IsWaitingForSnapshot() const noexcept { return m_waiting_for_snapshot_load.load(std::memory_order_relaxed); }
 
     /** Guess verification progress (as a fraction between 0.0=genesis and 1.0=current tip).
     * This is also the case in the assumeutxo context, meaning that the progress reported for
