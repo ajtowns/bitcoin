@@ -5032,6 +5032,11 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
 {
     AssertLockHeld(cs_main);
 
+    // What -assumeutxo sets the flag for is this load, and the flag is what holds
+    // blocks off while it runs: a caller that has not asked the node to wait for a
+    // snapshot has not asked for the load either.
+    Assert(IsWaitingForSnapshot());
+
     // What the file folds to is known only when it has been read, and the checks
     // below are about the whole of it, so this read accepts nothing: a file that
     // turns out not to be the chain an entry commits to must not leave its
