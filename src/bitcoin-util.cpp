@@ -17,6 +17,7 @@
 #include <core_io.h>
 #include <crypto/muhash.h>
 #include <crypto/sha256.h>
+#include <hash.h>
 #include <serialize.h>
 #include <streams.h>
 #include <univalue.h>
@@ -284,11 +285,23 @@ static int TxoutSetSummary(const std::vector<std::string>& args, std::string& st
     }
 
     // hash_serialized_3 is a stream hash, so it is taken by one consumer in file
-    // order; the muhash is a product and can be split across the workers.
+    // order, and the leaf commitment with it, since the queue has one consumer.
+    // The muhash is a product and can be split across the workers.
     SnapshotQueue hash_queue{QUEUE_BATCHES};
     uint256 hash_serialized_3;
-    std::thread stream_hash_thread{HashSnapshotBatches, std::ref(hash_queue),
-                                   std::ref(hash_serialized_3)};
+    SnapshotLeaves leaves;
+    std::thread stream_hash_thread{[&] {
+        HashWriter hasher{};
+        DataStream element{};
+        DataStream group{};
+        SnapshotBatchesByTxid(hash_queue, [&](std::span<const SnapshotItem*> items) {
+            // The commitment is taken over the file's own bytes, so the group is
+            // folded before the stream hash's sort reorders it.
+            FoldSnapshotGroup(leaves, group, items);
+            HashCoinStatsGroup(hasher, element, items);
+        });
+        hash_serialized_3 = hasher.GetHash();
+    }};
 
     std::optional<CAmount> total_amount{0};
     static constexpr uint64_t PROGRESS_INTERVAL{10000000};
@@ -333,6 +346,7 @@ static int TxoutSetSummary(const std::vector<std::string>& args, std::string& st
     summary.pushKV("txouts", static_cast<int64_t>(coins_done));
     summary.pushKV("total_amount", ValueFromAmount(*total_amount));
     summary.pushKV("hash_serialized_3", hash_serialized_3.GetHex());
+    summary.pushKV("hash_serialized_4", leaves.Root().GetHex());
     if (want_muhash) {
         MuHash3072 muhash;
         for (const auto& accumulator : accumulators) {

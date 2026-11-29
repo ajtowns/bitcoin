@@ -5,7 +5,6 @@
 #include <node/headers_commitment.h>
 
 #include <chain.h>
-#include <hash.h>
 #include <kernel/chainparams.h>
 #include <node/blockstorage.h>
 #include <serialize.h>
@@ -14,26 +13,17 @@
 #include <util/fs.h>
 #include <util/log.h>
 #include <util/result.h>
+#include <utxo_snapshot.h>
 
 #include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
-#include <string>
 #include <utility>
 #include <vector>
 
 namespace node {
 namespace {
-/** A chunk hashes with the tag the UTXO snapshot store hashes its leaves with,
- *  and the range's own nodes with the tag it hashes its branches with: this is
- *  a conformance hash of the same kind, over blocks rather than over the set. */
-const std::string LEAF_TAG{"BIP452Leaf"};
-const std::string NODE_TAG{"BIP452Branch"};
-
-const HashWriter LEAF_TAG_HASHER{TaggedHash(LEAF_TAG)};
-const HashWriter NODE_TAG_HASHER{TaggedHash(NODE_TAG)};
-
 void AppendBytes(std::vector<unsigned char>& out, std::span<const unsigned char> bytes)
 {
     out.insert(out.end(), bytes.begin(), bytes.end());
@@ -54,14 +44,15 @@ std::vector<const CBlockIndex*> ChainTo(const CBlockIndex& base)
 
 uint256 ChunkHash(std::span<const unsigned char> chunk)
 {
-    HashWriter ss{LEAF_TAG_HASHER};
-    ss.write(std::as_bytes(chunk));
-    return ss.GetSHA256();
+    // A chunk hashes the way a snapshot's leaf does, and the range's own nodes
+    // the way its branches do: a conformance hash of the same kind, over blocks
+    // rather than over the set.
+    return SnapshotLeafHash(chunk);
 }
 
-HeadersCommitmentBuilder::HeadersCommitmentBuilder() : m_range{NODE_TAG_HASHER} {}
+HeadersCommitmentBuilder::HeadersCommitmentBuilder() : m_range{SNAPSHOT_NODE_TAG_HASHER} {}
 
-HeadersCommitmentBuilder::HeadersCommitmentBuilder(ChunkSink sink) : m_range{NODE_TAG_HASHER}, m_sink{std::move(sink)} {}
+HeadersCommitmentBuilder::HeadersCommitmentBuilder(ChunkSink sink) : m_range{SNAPSHOT_NODE_TAG_HASHER}, m_sink{std::move(sink)} {}
 
 void HeadersCommitmentBuilder::CloseChunk()
 {

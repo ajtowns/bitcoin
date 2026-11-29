@@ -19,6 +19,7 @@
 #include <util/blockingqueue.h>
 #include <util/byte_units.h>
 #include <util/chaintype.h>
+#include <util/mmr.h>
 #include <util/result.h>
 #include <util/signalinterrupt.h>
 
@@ -28,6 +29,7 @@
 #include <cstdint>
 #include <ios>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -251,26 +253,91 @@ util::Result<void> ReadSnapshotBatches(AutoFile& file, uint64_t coins_expected, 
     return {};
 }
 
-/** Calculate hash_serialized_3 of the coins in `queue`, with numerically ordered output indices. */
-inline void HashSnapshotBatches(SnapshotQueue& queue, uint256& out)
+/** A leaf of the snapshot's coin stream: SNAPSHOT_LEAF_SIZE consecutive bytes
+ *  of it. 64 KiB is the granularity a bittorrent-style transfer already works
+ *  at, and it makes a message of leaf hashes the size of a leaf. */
+inline constexpr size_t SNAPSHOT_LEAF_SIZE{65536};
+
+/** A leaf hashes with the tag the store's leaves hash with, and the range's
+ *  inner nodes with the tag its branches do: tagged hashes, single SHA256 as in
+ *  BIP-340/341, so a leaf and an inner node can never be confused. */
+inline const std::string SNAPSHOT_LEAF_TAG{"BIP452Leaf"};
+inline const std::string SNAPSHOT_NODE_TAG{"BIP452Branch"};
+inline const HashWriter SNAPSHOT_LEAF_TAG_HASHER{TaggedHash(SNAPSHOT_LEAF_TAG)};
+inline const HashWriter SNAPSHOT_NODE_TAG_HASHER{TaggedHash(SNAPSHOT_NODE_TAG)};
+
+/** The hash of one leaf of a snapshot's coin stream. */
+inline uint256 SnapshotLeafHash(std::span<const unsigned char> leaf)
 {
-    // The hash object belongs to this thread, and the result is written into the
-    // caller's value before the thread ends, so joining it is all the
-    // synchronisation the reader needs.
-    HashWriter hasher{};
-    DataStream element{};
-    // The database orders VARINT-encoded output indices lexicographically,
-    // whereas the commitment orders them numerically. A transaction may also
-    // span batches: retain their storage until all its outputs can be hashed.
+    HashWriter ss{SNAPSHOT_LEAF_TAG_HASHER};
+    ss.write(std::as_bytes(leaf));
+    return ss.GetSHA256();
+}
+
+/** The commitment a snapshot's coin stream folds to: the merkle mountain range
+ *  over its leaves. The stream is the file's coins, without its 51-byte header
+ *  — header fields come from chainparams or are constants, so there is nothing
+ *  there that needs committing to, and a node can take this value off its own
+ *  UTXO set without knowing what a file's header will say.
+ *
+ *  The root commits to every byte of the coins in order, so it is checkable by
+ *  anything that has them: the node's own set, the dump that wrote the file, or
+ *  a reader of it.
+ *
+ *  A plain range, with no sum folded over it: a leaf's own coin count and total
+ *  value are not a function of its bytes — a 64 KiB boundary cuts a coin and a
+ *  txid group's header — which is the property a sum has to have to be
+ *  recomputable from the leaf. Chunks of a whole number of coins would give it,
+ *  at the cost of the fixed-size leaf the store's framing rests on. */
+class SnapshotLeaves
+{
+public:
+    /** Add the next bytes of the stream. */
+    void Write(std::span<const unsigned char> bytes)
+    {
+        while (!bytes.empty()) {
+            const size_t take{std::min(SNAPSHOT_LEAF_SIZE - m_filled, bytes.size())};
+            std::copy_n(bytes.begin(), take, m_leaf.begin() + m_filled);
+            m_filled += take;
+            bytes = bytes.subspan(take);
+            if (m_filled == SNAPSHOT_LEAF_SIZE) {
+                m_range.AddNode(SnapshotLeafHash(std::span<const unsigned char>{m_leaf}));
+                m_filled = 0;
+            }
+        }
+    }
+
+    /** The commitment to everything added so far, with a leaf in progress as
+     *  its last node. */
+    uint256 Root() const
+    {
+        // A copy of the range, so the stream can carry on past the point the
+        // root was taken at.
+        util::MMR<> range{m_range};
+        if (m_filled != 0) {
+            range.AddNode(SnapshotLeafHash(std::span<const unsigned char>{m_leaf}.first(m_filled)));
+        }
+        return range.Root().hash;
+    }
+
+private:
+    util::MMR<> m_range{SNAPSHOT_NODE_TAG_HASHER};
+    std::array<unsigned char, SNAPSHOT_LEAF_SIZE> m_leaf{};
+    size_t m_filled{0};
+};
+
+/** Walk the coins in `queue`, handing each transaction's coins to `handle` once
+ *  the next transaction starts, and the last one at the end. They come in file
+ *  order, which is the order the file holds them in, and the batches they came
+ *  from are retained until the call returns. `handle` may reorder the group it
+ *  is given; everything after the group is the walker's. */
+template <typename Handle>
+void SnapshotBatchesByTxid(SnapshotQueue& queue, Handle&& handle)
+{
     std::vector<const SnapshotItem*> outputs;
     std::vector<SnapshotBatch> retained;
     const auto flush = [&] {
-        std::ranges::sort(outputs, {}, [](const SnapshotItem* item) { return item->outpoint.n; });
-        for (const auto* item : outputs) {
-            element.clear();
-            WriteCoinStatsElement(element, item->outpoint, item->coin);
-            hasher.write(std::as_bytes(MakeUCharSpan(element)));
-        }
+        if (!outputs.empty()) handle(std::span<const SnapshotItem*>{outputs});
         outputs.clear();
         retained.clear();
     };
@@ -283,6 +350,49 @@ inline void HashSnapshotBatches(SnapshotQueue& queue, uint256& out)
         retained.push_back(std::move(items));
     }
     flush();
+}
+
+/** Add one transaction's coins to a hash_serialized_3 stream, in the order the
+ *  commitment wants: output indices numerically, where the database orders
+ *  their VARINT encodings. */
+inline void HashCoinStatsGroup(HashWriter& hasher, DataStream& element, std::span<const SnapshotItem*> items)
+{
+    std::ranges::sort(items, {}, [](const SnapshotItem* item) { return item->outpoint.n; });
+    for (const auto* item : items) {
+        element.clear();
+        WriteCoinStatsElement(element, item->outpoint, item->coin);
+        hasher.write(std::as_bytes(MakeUCharSpan(element)));
+    }
+}
+
+/** Add one transaction's coins to the leaf commitment, framed the way the file
+ *  holds them: the txid, the number of coins, then each coin's output index and
+ *  itself. The framing must stay identical to the file's writer
+ *  (rpc/blockchain.cpp's `write_coins_to_file`), since the leaves are the
+ *  file's own bytes. */
+inline void FoldSnapshotGroup(SnapshotLeaves& leaves, DataStream& group, std::span<const SnapshotItem*> items)
+{
+    group.clear();
+    group << items.front()->outpoint.hash;
+    WriteCompactSize(group, items.size());
+    for (const auto* item : items) {
+        WriteCompactSize(group, item->outpoint.n);
+        group << item->coin;
+    }
+    leaves.Write(MakeUCharSpan(group));
+}
+
+/** Calculate hash_serialized_3 of the coins in `queue`, with numerically ordered output indices. */
+inline void HashSnapshotBatches(SnapshotQueue& queue, uint256& out)
+{
+    // The hash object belongs to this thread, and the result is written into the
+    // caller's value before the thread ends, so joining it is all the
+    // synchronisation the reader needs.
+    HashWriter hasher{};
+    DataStream element{};
+    SnapshotBatchesByTxid(queue, [&](std::span<const SnapshotItem*> items) {
+        HashCoinStatsGroup(hasher, element, items);
+    });
     out = hasher.GetHash();
 }
 
