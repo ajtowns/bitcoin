@@ -34,7 +34,11 @@ struct AssumeutxoHash : public BaseHash<uint256> {
 struct AssumeutxoData {
     int height;
 
-    //! The expected hash of the deserialized UTXO set.
+    //! The commitment to the UTXO set's coins: the merkle mountain range over
+    //! 64 KiB leaves of their serialized bytes, hash_serialized_4 to the RPC. A
+    //! node computes it from its own UTXO set, a snapshot's coins are checked
+    //! against it when they are loaded, and `bitcoin-util txoutsetsummary`
+    //! reports it for a file.
     AssumeutxoHash hash_serialized;
 
     //! Used to populate the m_chain_tx_count value, which is used during BlockManager::LoadBlockIndex().
@@ -53,6 +57,14 @@ struct AssumeutxoData {
     //! these come from; it is zero where that has not been done for a chain yet,
     //! which the same log reports.
     uint256 hash_headers;
+
+    //! How many coins the UTXO set at the base height holds, which is the one
+    //! field of a snapshot file's 51-byte header that is not a constant, the
+    //! node's own chain, or the base blockhash above: a reader can count them
+    //! from the coins themselves, but only after them, and the header is written
+    //! first, so a file assembled from the leaves alone cannot write it. Zero
+    //! where that has not been done for a chain yet.
+    uint64_t coins_count;
 };
 
 /**

@@ -194,6 +194,7 @@ public:
                 .m_chain_tx_count = 991032194,
                 .blockhash = uint256{"0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5"},
                 .hash_headers = uint256{"8664d7c3d24cc06cdae98f6f7c8c1c8b343814b6a6a83844b2a19a772045bf8b"},
+                .coins_count = 0,
             },
             {
                 .height = 880'000,
@@ -201,6 +202,7 @@ public:
                 .m_chain_tx_count = 1145604538,
                 .blockhash = uint256{"000000000000000000010b17283c3c400507969a9c2afd1dcf2082ec5cca2880"},
                 .hash_headers = uint256{"ce20693f9dca747162cd39c09c56b1f91e244670da5d781bcda260674f8c0f37"},
+                .coins_count = 0,
             },
             {
                 .height = 910'000,
@@ -208,6 +210,7 @@ public:
                 .m_chain_tx_count = 1226586151,
                 .blockhash = uint256{"0000000000000000000108970acb9522ffd516eae17acddcb1bd16469194a821"},
                 .hash_headers = uint256{"1e9acc2e3bfab2595a9dd5ca1619db17c8757e0080e2c8cce60633f664305c64"},
+                .coins_count = 0,
             },
             {
                 .height = 935'000,
@@ -215,6 +218,7 @@ public:
                 .m_chain_tx_count = 1305397408,
                 .blockhash = uint256{"0000000000000000000147034958af1652b2b91bba607beacc5e72a56f0fb5ee"},
                 .hash_headers = uint256{"08e55ff21d8a4e310011882c137252e464857c4d8205dccd4fc2eca564c20b1b"},
+                .coins_count = 0,
             },
             {
                 .height = 965'000,
@@ -222,6 +226,7 @@ public:
                 .m_chain_tx_count = 1429611231,
                 .blockhash = uint256{"00000000000000000001595977e6000ce56129f5c9b4073e31ccc30b90b97da9"},
                 .hash_headers = uint256{"a45f0b836d173af1e3dddc91ed3f087de5555919bbc340124541f57efea96c31"},
+                .coins_count = 0,
             }
         };
 
@@ -320,6 +325,7 @@ public:
                 .m_chain_tx_count = 66484552,
                 .blockhash = uint256{"0000000000000093bcb68c03a9a168ae252572d348a2eaeba2cdf9231d73206f"},
                 .hash_headers = uint256{"05bd4355dc9d2095c08c7175e46b4f0123f80024bd414e161584c6cc85ab917d"},
+                .coins_count = 0,
             },
             {
                 .height = 4'840'000,
@@ -327,6 +333,7 @@ public:
                 .m_chain_tx_count = 536078574,
                 .blockhash = uint256{"00000000000000f4971a7fb37fbdff89315b69a2e1920c467654a382f0d64786"},
                 .hash_headers = uint256{"26f1973d8d34b591200ef8e8bdbd68caf4e5d21bf288a0a9fbf94a0eea85b348"},
+                .coins_count = 0,
             },
             {
                 .height = 5'125'000,
@@ -334,6 +341,7 @@ public:
                 .m_chain_tx_count = 536708663,
                 .blockhash = uint256{"00000000000009ad1946e21cb4f1a6323ee99c89017b59d5166472672b868133"},
                 .hash_headers = uint256{"151f9f8873a6575a6a60341d8d796bdb92afb31e0f44fc50378a589aed23f9b0"},
+                .coins_count = 0,
             }
         };
 
@@ -437,6 +445,7 @@ public:
                 .m_chain_tx_count = 11347043,
                 .blockhash = uint256{"0000000002ebe8bcda020e0dd6ccfbdfac531d2f6a81457191b99fc2df2dbe3b"},
                 .hash_headers = uint256{"c44045aeb4c633b2c9c5e8a2d840ce21d646a5fcc46b45f6822ae84df5288c3f"},
+                .coins_count = 0,
             },
             {
                 .height = 120'000,
@@ -444,6 +453,7 @@ public:
                 .m_chain_tx_count = 14141057,
                 .blockhash = uint256{"000000000bd2317e51b3c5794981c35ba894ce27d3e772d5c39ecd9cbce01dc8"},
                 .hash_headers = uint256{"9c1f907c9a851549c7d989305f6a8ec1e4888b1bc604a9fea1c426feb1d305b0"},
+                .coins_count = 0,
             },
             {
                 .height = 150'000,
@@ -451,6 +461,7 @@ public:
                 .m_chain_tx_count = 14810011,
                 .blockhash = uint256{"0000000000d9877342754dea8ec1eb24631517d38e3443c370465ee53a8b7434"},
                 .hash_headers = uint256{"a904ed539615af955506657f003a0f332e83098b1960468ee7f7ccb89c7bfb09"},
+                .coins_count = 0,
             }
         };
 
@@ -557,6 +568,7 @@ public:
                 .m_chain_tx_count = 2289496,
                 .blockhash = uint256{"0000003ca3c99aff040f2563c2ad8f8ec88bd0fd6b8f0895cfaf1ef90353a62c"},
                 .hash_headers = uint256{"8c2953379f9083dbac67b422fef1deb4c4e52c0a5545950e347437f0e73f10dd"},
+                .coins_count = 0,
             },
             {
                 .height = 290'000,
@@ -564,6 +576,7 @@ public:
                 .m_chain_tx_count = 28547497,
                 .blockhash = uint256{"0000000577f2741bb30cd9d39d6d71b023afbeb9764f6260786a97969d5c9ac0"},
                 .hash_headers = uint256{"b0cf91dbff0d63cb55fc08e443f88781b0016e5489230f743de76dd8930ba4b2"},
+                .coins_count = 0,
             },
             {
                 .height = 320'000,
@@ -571,6 +584,7 @@ public:
                 .m_chain_tx_count = 32079110,
                 .blockhash = uint256{"0000000740ae66b284da84387dcfa14d7b1385b0bad482005ba4e770ea6c4b95"},
                 .hash_headers = uint256{"0586ab5c461d54f68d5ddb9749f7ccf737d5342c084776430720588970567c0a"},
+                .coins_count = 0,
             }
         };
 
@@ -661,6 +675,7 @@ public:
                 .m_chain_tx_count = 111,
                 .blockhash = uint256{"135eec25a6fb277884e5824e7aa7d052c4868161c99a5122170b5266f86c273d"},
                 .hash_headers = uint256{},
+                .coins_count = 0,
             },
             {
                 // For use by fuzz target src/test/fuzz/utxo_snapshot.cpp
@@ -669,6 +684,7 @@ public:
                 .m_chain_tx_count = 201,
                 .blockhash = uint256{"385901ccbd69dff6bbd00065d01fb8a9e464dede7cfe0372443884f9b1dcf6b9"},
                 .hash_headers = uint256{"6c1dd62b3e9895f752ab9e5d4f6d1bee3e545bb1d6182944e85b95736becfec3"},
+                .coins_count = 0,
             },
             {
                 // For use by test/functional/feature_assumeutxo.py and test/functional/tool_bitcoin_chainstate.py
@@ -677,6 +693,7 @@ public:
                 .m_chain_tx_count = 334,
                 .blockhash = uint256{"0c552ced4721c249a389eb9b08cb8da261cd46f0e7b5f9d064d48f3113406853"},
                 .hash_headers = uint256{"87d2f5243c1aa3a7fa74b077492dfbb2ecb95d6cc2fb0ba317ba23f9acc2553a"},
+                .coins_count = 0,
             },
         };
 
