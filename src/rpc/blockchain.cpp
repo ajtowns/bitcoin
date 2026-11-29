@@ -25,6 +25,7 @@
 #include <index/base.h>
 #include <index/blockfilterindex.h>
 #include <index/coinstatsindex.h>
+#include <init.h>
 #include <interfaces/types.h>
 #include <kernel/coinstats.h>
 #include <logging/timer.h>
@@ -3576,11 +3577,18 @@ static RPCMethod loadtxoutset()
     return RPCMethod{
         "loadtxoutset",
         "Load the serialized UTXO set from a file.\n"
-        "Once this snapshot is loaded, its contents will be "
-        "deserialized into a second chainstate data structure, which is then used to sync to "
-        "the network's tip. "
-        "Meanwhile, the original chainstate will complete the initial block download process in "
-        "the background, eventually validating up to the block that the snapshot is based upon.\n\n"
+        "How the set is used is what the node was started for.\n\n"
+
+        "Without -assumeutxo its contents will be deserialized into a second chainstate data "
+        "structure, which is then used to sync to the network's tip. Meanwhile, the original "
+        "chainstate will complete the initial block download process in the background, eventually "
+        "validating up to the block that the snapshot is based upon.\n\n"
+
+        "With -assumeutxo the node was started waiting for the snapshot it will run on, and this is "
+        "what loads it: headers_path is the chain the block index is given, checked against the "
+        "header commitment of the chainparams entry the option names, and the set is written into the "
+        "chainstate the node runs on, at the block that entry is for. The node then syncs from there, "
+        "with no block data below it, so the datadir has to be one a pruned node can run on.\n\n"
 
         "The result is a usable bitcoind instance that is current with the network tip in a "
         "matter of minutes rather than hours. UTXO snapshot are typically obtained from "
@@ -3594,6 +3602,10 @@ static RPCMethod loadtxoutset()
                 RPCArg::Type::STR,
                 RPCArg::Optional::NO,
                 "path to the snapshot file. If relative, will be prefixed by datadir."},
+            {"headers_path",
+                RPCArg::Type::STR,
+                RPCArg::Optional::OMITTED,
+                "path to the header chain file, for a node started with -assumeutxo: the chain's headers from genesis to the block the snapshot is based on, in the chunks their commitment is taken over, so the file folds to the hash_headers of that entry. If relative, will be prefixed by datadir."},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -3602,16 +3614,88 @@ static RPCMethod loadtxoutset()
                     {RPCResult::Type::STR_HEX, "tip_hash", "the hash of the base of the snapshot"},
                     {RPCResult::Type::NUM, "base_height", "the height of the base of the snapshot"},
                     {RPCResult::Type::STR, "path", "the absolute path that the snapshot was loaded from"},
+                    {RPCResult::Type::STR, "chainstate", "the chainstate the set went into: \"own\" for the node's own chainstate, \"background\" for a second chainstate that validates what it holds in the background"},
                 }
         },
         RPCExamples{
-            HelpExampleCli("-rpcclienttimeout=0 loadtxoutset", "utxo.dat")
+            HelpExampleCli("-rpcclienttimeout=0 loadtxoutset", "utxo.dat") +
+            HelpExampleCli("-rpcclienttimeout=0 loadtxoutset", "utxo.dat headers.dat")
         },
         [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
 {
     NodeContext& node = EnsureAnyNodeContext(request.context);
     ChainstateManager& chainman = EnsureChainman(node);
-    const fs::path path{AbsPathForConfigVal(EnsureArgsman(node), fs::u8path(self.Arg<std::string_view>("path")))};
+    ArgsManager& args{EnsureArgsman(node)};
+    const fs::path path{AbsPathForConfigVal(args, fs::u8path(self.Arg<std::string_view>("path")))};
+    const std::optional<std::string_view> headers_arg{self.MaybeArg<std::string_view>("headers_path")};
+
+    // What the node was started for is what says which of the two loads this is:
+    // without -assumeutxo the set goes into a second chainstate, which validates
+    // what it holds in the background while the node runs on the set; with it the
+    // node was started for a snapshot, so the set becomes the chainstate the node
+    // runs on, and the header chain is what the block index is given.
+    const std::optional<AssumeutxoData> snapshot{AssumeutxoEntryToLoad(args, chainman.GetParams())};
+    if (snapshot) {
+        // A node with -assumeutxo has nothing connected: what it is going to run
+        // on is the snapshot it waits for, and this is the load that gives it
+        // one. Both files are what it takes, so both have to be here, and the
+        // chain has to be the one the entry the option names commits to. Nothing
+        // about the set is read before that holds.
+        if (!headers_arg) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                "this node was started with -assumeutxo and is waiting for its snapshot: headers_path is the chain the block index is given, checked against the entry's header commitment");
+        }
+        // The load replaces the chainstate the node runs on, so it can only run
+        // while the node still waits for it: once one has been loaded the wait is
+        // over, and what the node runs on is that snapshot rather than a place to
+        // put another.
+        if (!chainman.IsWaitingForSnapshot()) {
+            throw JSONRPCError(
+                RPC_MISC_ERROR,
+                "the snapshot this node was started for has already been loaded");
+        }
+        const fs::path headers_path{AbsPathForConfigVal(args, fs::u8path(*headers_arg))};
+
+        AutoFile set_file{fsbridge::fopen(path, "rb")};
+        if (set_file.IsNull()) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                "Couldn't open file " + path.utf8string() + " for reading.");
+        }
+        SnapshotMetadata set_metadata;
+        try {
+            set_file >> set_metadata;
+            set_metadata.CheckNetwork(chainman.GetParams().MessageStart());
+        } catch (const std::ios_base::failure& e) {
+            throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("Unable to parse metadata: %s", e.what()));
+        }
+
+        // The load takes the header chain into the index and the set into the
+        // chainstate the node runs on, and clears the wait at the end of it. The
+        // two files are checked against each other and against that entry, so a
+        // refusal leaves the datadir as it was.
+        LOCK(::cs_main);
+        if (auto loaded{chainman.LoadAssumeutxoFromFiles(headers_path, std::optional<fs::path>{path}, *snapshot, /*coins_error_cb=*/[] {})}; !loaded) {
+            throw JSONRPCError(
+                RPC_MISC_ERROR,
+                strprintf("Unable to load the snapshot into the chainstate the node runs on: %s", util::ErrorString(loaded).original));
+        }
+
+        UniValue result(UniValue::VOBJ);
+        result.pushKV("coins_loaded", set_metadata.m_coins_count);
+        result.pushKV("tip_hash", snapshot->blockhash.ToString());
+        result.pushKV("base_height", snapshot->height);
+        result.pushKV("path", fs::PathToString(path));
+        result.pushKV("chainstate", "own");
+        return result;
+    }
+
+    if (headers_arg) {
+        throw JSONRPCError(
+            RPC_INVALID_PARAMETER,
+            "headers_path is only for a node started with -assumeutxo: this node has its own header chain, and the load takes the set from there");
+    }
 
     FILE* file{fsbridge::fopen(path, "rb")};
     AutoFile afile{file};
@@ -3648,6 +3732,7 @@ static RPCMethod loadtxoutset()
     result.pushKV("tip_hash", snapshot_index.GetBlockHash().ToString());
     result.pushKV("base_height", snapshot_index.nHeight);
     result.pushKV("path", fs::PathToString(path));
+    result.pushKV("chainstate", "background");
     return result;
 },
     };

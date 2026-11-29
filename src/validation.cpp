@@ -5055,6 +5055,43 @@ bool ChainstateManager::LoadBlockIndex()
     return true;
 }
 
+util::Result<void> ChainstateManager::ResolveSnapshotWait()
+{
+    AssertLockHeld(::cs_main);
+    if (!IsWaitingForSnapshot()) return {};
+
+    const AssumeutxoData& au_data{*m_snapshot_to_load};
+    const CBlockIndex* pindex_base{m_blockman.LookupBlockIndex(au_data.blockhash)};
+    Chainstate& chainstate{CurrentChainstate()};
+    // The block the snapshot is for can already be on the chain the datadir has:
+    // the node has run to it or past it, and the coins it is running on are the
+    // ones the snapshot would give it. There is nothing to load, then, and loading
+    // anyway would take the chain back to that block and make it be validated up
+    // again from there -- so all that is left to do is say so and leave the node
+    // running on the chain it has.
+    if (pindex_base != nullptr && chainstate.m_chain.Contains(*pindex_base)) {
+        LogInfo("[assumeutxo] the block the snapshot is for at height %d is an ancestor of the tip at height %d: there is nothing to load, continuing with the chain the datadir has",
+                au_data.height, chainstate.m_chain.Height());
+        m_waiting_for_snapshot_load = false;
+        return {};
+    }
+    // A chain that has not reached the block, or has run past it without it, is
+    // one the snapshot cannot go into: the first wants the chainstate deleted and
+    // the node started again, and the second is a different chain.
+    if (chainstate.m_chain.Height() > 0 && chainstate.m_chain.Height() < au_data.height) {
+        return util::Error{Untranslated(strprintf("%s has a chain to height %d, below the block at height %d that the snapshot is for: delete the chainstate and start again",
+                                                  fs::PathToString(chainstate.StoragePath()), chainstate.m_chain.Height(), au_data.height))};
+    }
+    if (pindex_base != nullptr && chainstate.m_chain.Height() >= au_data.height && !chainstate.m_chain.Contains(*pindex_base)) {
+        return util::Error{Untranslated(strprintf("%s has a chain to height %d, and the block at height %d that the snapshot is for is not on it",
+                                                  fs::PathToString(chainstate.StoragePath()), chainstate.m_chain.Height(), au_data.height))};
+    }
+
+    // The datadir has no chain to compare, or none that reaches the block: the
+    // snapshot is still to arrive.
+    return {};
+}
+
 util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& headers_path,
                                                               const std::optional<fs::path>& txout_path,
                                                               const AssumeutxoData& au_data,
@@ -5124,35 +5161,12 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
 
     if (txout_path) {
         // What the UTXO set replaces is the chainstate the node runs on, and the
-        // snapshot's block is where the chain the set is for starts. So what the
-        // set is for is a chainstate that does not have that block. A chain above
-        // genesis but below the block is one the node has built part of for
-        // itself, which wants the chainstate deleted and the node started again,
-        // and a chain that has run past the block without it is a different chain:
-        // both are refused, with a message that says which is which.
-        const CBlockIndex* pindex_base{m_blockman.LookupBlockIndex(au_data.blockhash)};
-        Assert(pindex_base != nullptr); // the headers above are in the index
+        // snapshot's block is where the chain the set is for starts. What that
+        // chainstate holds decides whether there is anything to load, and whether a
+        // load can fit at all: the same question the startup path asks of the chain
+        // the datadir came with, so both go through the one place that answers it.
+        if (auto result{ResolveSnapshotWait()}; !result) return result;
         Chainstate& chainstate{CurrentChainstate()};
-        // The block the snapshot is for can already be on the chain the datadir
-        // has: the node has run to it or past it, and the coins it is running on
-        // are the ones the snapshot would give it. There is nothing to load, then,
-        // and loading anyway would take the chain back to that block and make it
-        // be validated up again from there -- so all that is left to do is say so
-        // and leave the node running on the chain it has.
-        if (chainstate.m_chain.Contains(*pindex_base)) {
-            LogInfo("[assumeutxo] the block the snapshot is for at height %d is an ancestor of the tip at height %d: there is nothing to load, continuing with the chain the datadir has",
-                    au_data.height, chainstate.m_chain.Height());
-            m_waiting_for_snapshot_load = false;
-            return {};
-        }
-        if (chainstate.m_chain.Height() > 0 && chainstate.m_chain.Height() < au_data.height) {
-            return util::Error{Untranslated(strprintf("%s has a chain to height %d, below the block at height %d that the snapshot is for: delete the chainstate and start again",
-                                                      fs::PathToString(chainstate.StoragePath()), chainstate.m_chain.Height(), au_data.height))};
-        }
-        if (chainstate.m_chain.Height() >= au_data.height && !chainstate.m_chain.Contains(*pindex_base)) {
-            return util::Error{Untranslated(strprintf("%s has a chain to height %d, and the block at height %d that the snapshot is for is not on it",
-                                                      fs::PathToString(chainstate.StoragePath()), chainstate.m_chain.Height(), au_data.height))};
-        }
 
         // The two files are written from the same target index, so a coins file
         // whose metadata ends somewhere else cannot be the set this chain holds.
@@ -6301,7 +6315,8 @@ static ChainstateManager::Options&& Flatten(ChainstateManager::Options&& opts)
 
 ChainstateManager::ChainstateManager(const util::SignalInterrupt& interrupt, Options options, node::BlockManager::Options blockman_options)
     : m_script_check_queue{/*batch_size=*/128, std::clamp(options.worker_threads_num, 0, MAX_SCRIPTCHECK_THREADS)},
-      m_waiting_for_snapshot_load{options.initialize_from_snapshot},
+      m_waiting_for_snapshot_load{options.snapshot_to_load.has_value()},
+      m_snapshot_to_load{std::move(options.snapshot_to_load)},
       m_interrupt{interrupt},
       m_options{Flatten(std::move(options))},
       m_blockman{interrupt, std::move(blockman_options)},

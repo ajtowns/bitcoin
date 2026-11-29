@@ -1013,6 +1013,10 @@ private:
      */
     std::atomic_bool m_waiting_for_snapshot_load{false};
 
+    //! The snapshot the node was started for, and what a load has to be for: set
+    //! from -assumeutxo, and never changed.
+    const std::optional<AssumeutxoData> m_snapshot_to_load;
+
 protected:
     CBlockIndex* m_best_invalid GUARDED_BY(::cs_main){nullptr};
 
@@ -1226,6 +1230,15 @@ public:
 
     /** Whether the node is waiting for a snapshot to be loaded into the chainstate it will run on. */
     bool IsWaitingForSnapshot() const noexcept { return m_waiting_for_snapshot_load.load(std::memory_order_relaxed); }
+
+    /**
+     * Settle the wait for the snapshot the node was started for against the chain
+     * the datadir came with: the wait is over when that chain already holds the
+     * block the snapshot is for, and a chain past that block without it is one no
+     * load can put the snapshot into, which comes back as the reason. Nothing is
+     * consulted, and nothing happens, when the node is not waiting.
+     */
+    util::Result<void> ResolveSnapshotWait() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** Guess verification progress (as a fraction between 0.0=genesis and 1.0=current tip).
     * This is also the case in the assumeutxo context, meaning that the progress reported for

@@ -5,10 +5,10 @@
 #ifndef BITCOIN_KERNEL_CHAINSTATEMANAGER_OPTS_H
 #define BITCOIN_KERNEL_CHAINSTATEMANAGER_OPTS_H
 
-#include <kernel/notifications_interface.h>
-
 #include <arith_uint256.h>
 #include <dbwrapper.h>
+#include <kernel/chainparams.h>
+#include <kernel/notifications_interface.h>
 #include <script/sigcache.h>
 #include <txdb.h>
 #include <uint256.h>
@@ -51,8 +51,10 @@ struct ChainstateManagerOpts {
     int32_t prevoutfetch_threads_num{DEFAULT_PREVOUTFETCH_THREADS};
     size_t script_execution_cache_bytes{DEFAULT_SCRIPT_EXECUTION_CACHE_BYTES};
     size_t signature_cache_bytes{DEFAULT_SIGNATURE_CACHE_BYTES};
-    //! Do an assumeutxo initialization from snapshot
-    bool initialize_from_snapshot{false};
+    //! The snapshot the node runs on nothing until it is given, which is what
+    //! -assumeutxo names it as: the chain the datadir came with is checked against
+    //! this entry before it is activated, and a load has to be for it.
+    std::optional<AssumeutxoData> snapshot_to_load{};
 };
 
 } // namespace kernel

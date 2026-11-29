@@ -6,7 +6,11 @@
 #ifndef BITCOIN_INIT_H
 #define BITCOIN_INIT_H
 
+#include <chainparams.h>
+#include <kernel/chainparams.h>
+
 #include <atomic>
+#include <optional>
 
 //! Default value for -daemon option
 inline constexpr bool DEFAULT_DAEMON = false;
@@ -78,5 +82,12 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc=false);
 
 /** Validates requirements to run the indexes and spawns each index initial sync thread */
 bool StartIndexBackgroundSync(node::NodeContext& node);
+
+/**
+ * The snapshot -assumeutxo names, for a caller that has to ask the same question
+ * the startup checks asked: the entry at the height the option gives, or the
+ * highest the chain commits to for the bare flag, or nothing if the option is off.
+ */
+std::optional<AssumeutxoData> AssumeutxoEntryToLoad(const ArgsManager& args, const CChainParams& chainparams);
 
 #endif // BITCOIN_INIT_H

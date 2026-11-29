@@ -1317,6 +1317,13 @@ void ImportBlocks(ChainstateManager& chainman, std::span<const fs::path> import_
         }
     }
 
+    // The node may have been started for a snapshot. What the datadir came with
+    // decides whether that wait is already over, or is one no load can end, and
+    // either way it is settled before the chain is activated.
+    if (auto result = WITH_LOCK(::cs_main, return chainman.ResolveSnapshotWait()); !result) {
+        chainman.GetNotifications().fatalError(util::ErrorString(result));
+    }
+
     // scan for better chains in the block chain database, that are not yet connected in the active best chain
     if (auto result = chainman.ActivateBestChains(); !result) {
         chainman.GetNotifications().fatalError(util::ErrorString(result));
