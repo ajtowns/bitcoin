@@ -141,14 +141,22 @@ void utxo_snapshot_fuzz(FuzzBufferType buffer)
             std::vector<uint8_t> file_data{ConsumeRandomLengthByteVector(fuzzed_data_provider)};
             outfile << std::span{file_data};
         } else {
+            // The file holds coins in txid order, not the order the blocks came
+            // in, so the set the chain builds is not the set this writes unless
+            // the coins are sorted first.
             int height{1};
+            std::vector<std::pair<Txid, Coin>> coins;
             for (const auto& block : *g_chain) {
                 auto coinbase{block->vtx.at(0)};
-                outfile << coinbase->GetHash();
+                coins.emplace_back(coinbase->GetHash(), Coin(coinbase->vout[0], height, /*fCoinBaseIn=*/true));
+                height++;
+            }
+            std::ranges::sort(coins, {}, [](const auto& coin) { return coin.first; });
+            for (const auto& [txid, coin] : coins) {
+                outfile << txid;
                 WriteCompactSize(outfile, 1); // number of coins for the hash
                 WriteCompactSize(outfile, 0); // index of coin
-                outfile << Coin(coinbase->vout[0], height, /*fCoinBaseIn=*/true);
-                height++;
+                outfile << coin;
             }
         }
         if constexpr (INVALID) {
