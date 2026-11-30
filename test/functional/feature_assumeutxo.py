@@ -1015,6 +1015,11 @@ class AssumeutxoTest(BitcoinTestFramework):
         # operator wants is the chainstate gone and the node started again. So a
         # node started for a snapshot over that chain says which chain is in the
         # way, naming the height it reached, and stops.
+        # -stopatheight stops once the tip reaches the height, and a peer can hand
+        # over more than one block before it does, so the chain may end a block or
+        # two past 110. The case is a chain short of the snapshot's block, which
+        # the node names along with the height it reached, so the height is not
+        # pinned here.
         self.log.info("Checking a chain below the snapshot's block is refused")
         self.start_node(3, extra_args=["-stopatheight=110"])
         # The peer is what the node needs to reach 110, and connect_nodes waits for
@@ -1027,7 +1032,8 @@ class AssumeutxoTest(BitcoinTestFramework):
         loaded.wait_until_stopped()
         loaded.start(extra_args=["-assumeutxo", "-prune=1"])
         loaded.wait_until_stopped(expect_error=True, expected_stderr=re.compile(
-            f"has a chain to height 110, below the block at height {SNAPSHOT_BASE_HEIGHT} that the snapshot is for"))
+            r"has a chain to height \d+, below the block at height "
+            f"{SNAPSHOT_BASE_HEIGHT} that the snapshot is for"))
 
         # While the node is waiting for the chainstate, a peer with a chain does
         # not get blocks pulled from it: what it will run on is the UTXO set it is
