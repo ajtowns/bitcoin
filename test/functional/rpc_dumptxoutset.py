@@ -106,7 +106,7 @@ class DumptxoutsetTest(BitcoinTestFramework):
 
         # Both are deterministic, from the mocked time the chain was mined at:
         # the commitment over genesis..100, which is what a chainparams entry
-        # for a height holds as hash_headers, and the header file's own bytes,
+        # for a height holds as mmr_hash_headers, and the header file's own bytes,
         # whose first chunk leads with a zero hash because genesis opens it.
         assert_equal(headers_out['headers_hash'], 'e424c3037f17db8b9e1dc7062aa55b8cf1b69729fdfc2f7ab397d7145cb4c119')
         assert_equal(sha256sum_file(str(headers_path)).hex(), 'd5160359e1cf363244711adec64d35fb75d1f9e90c644a1f2f5ccae66fd137a9')

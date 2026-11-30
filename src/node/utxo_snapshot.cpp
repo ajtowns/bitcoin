@@ -191,11 +191,21 @@ void SnapshotWriteTask(DBBatchQueue& to_write, DBBatchQueue& to_reuse, std::opti
     }
 }
 
-util::Result<void> CheckSnapshotCommitment(const uint256& hash_serialized, const AssumeutxoData& au_data)
+util::Result<void> CheckSnapshotCommitment(const uint256& mmr_root, const AssumeutxoData& au_data)
 {
-    if (AssumeutxoHash{hash_serialized} != au_data.hash_serialized) {
+    // Zero is an entry no chain has been generated for yet, which is the same
+    // convention mmr_hash_headers uses: unset, and not checked. The value the file
+    // hashes to is logged, which is where such an entry's commitment comes from.
+    if (au_data.mmr_hash_utxo == AssumeutxoHash{uint256{}}) {
+        LogInfo("[snapshot] no commitment for height %d: the file's coins hash to %s",
+                au_data.height, mmr_root.ToString());
+        return {};
+    }
+    if (AssumeutxoHash{mmr_root} != au_data.mmr_hash_utxo) {
+        LogWarning("[snapshot] the coins hash to %s, where the entry for height %d holds %s",
+                   mmr_root.ToString(), au_data.height, au_data.mmr_hash_utxo.ToString());
         return util::Error{Untranslated(strprintf("Bad snapshot content hash: expected %s, got %s",
-            au_data.hash_serialized.ToString(), hash_serialized.ToString()))};
+            au_data.mmr_hash_utxo.ToString(), mmr_root.ToString()))};
     }
     return {};
 }
@@ -207,12 +217,21 @@ util::Result<void> WriteSnapshotCoins(AutoFile& file, uint64_t coins_expected,
                                       const AssumeutxoData& au_data, CDBWrapper& db,
                                       const util::SignalInterrupt& interrupt)
 {
+    // The file names the set it holds twice over, by block and by how many
+    // coins; the count is the one the entry carries, so it is held against the
+    // file's before the coins are read.
+    if (au_data.coins_count != 0 && coins_expected != au_data.coins_count) {
+        return util::Error{Untranslated(strprintf(
+            "Bad snapshot - %d coins, where the entry for height %d holds %d",
+            coins_expected, au_data.height, au_data.coins_count))};
+    }
+
     LogInfo("[snapshot] loading %d coins from snapshot %s", coins_expected, base_blockhash.ToString());
 
     std::optional<bilingual_str> reader_error{};
     std::optional<bilingual_str> serialize_error{};
     std::optional<bilingual_str> writer_error{};
-    uint256 hash_serialized{};
+    SnapshotLeaves leaves{};
 
     SnapshotQueue hash_queue{SNAPSHOT_QUEUE_BATCHES};
     SnapshotQueue serialize_queue{SNAPSHOT_QUEUE_BATCHES};
@@ -250,7 +269,7 @@ util::Result<void> WriteSnapshotCoins(AutoFile& file, uint64_t coins_expected,
         if (!res) reader_error = util::ErrorString(res);
     }};
     std::thread hash_thread{util::TraceThread, "utxohash", [&] {
-        HashSnapshotBatches(hash_queue, hash_serialized);
+        HashSnapshotBatches(hash_queue, leaves);
     }};
     std::thread serialize_thread{util::TraceThread, "utxoser", [&] {
         SnapshotSerializeTask(serialize_queue, to_write, to_reuse, db, serialize_error);
@@ -273,7 +292,7 @@ util::Result<void> WriteSnapshotCoins(AutoFile& file, uint64_t coins_expected,
     if (serialize_error) return util::Error{*serialize_error};
     if (writer_error) return util::Error{*writer_error};
 
-    if (auto commit_result = CheckSnapshotCommitment(hash_serialized, au_data); !commit_result) {
+    if (auto commit_result = CheckSnapshotCommitment(leaves.Root(), au_data); !commit_result) {
         return commit_result;
     }
 

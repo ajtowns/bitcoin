@@ -139,7 +139,9 @@ class AssumeutxoTest(BitcoinTestFramework):
                 f.write(valid_snapshot_contents[:43])
                 f.write((valid_num_coins + off).to_bytes(8, "little"))
                 f.write(valid_snapshot_contents[43 + 8:])
-            expected_error(msg="Bad snapshot - coins left over after deserializing 298 coins." if off == -1 else "Bad snapshot format or truncated snapshot after deserializing 299 coins.")
+            # The entry's count is checked before the coins are read, so this is
+            # refused there rather than by the reader.
+            expected_error(msg="Bad snapshot - {} coins, where the entry for height {} holds {}".format(valid_num_coins + off, SNAPSHOT_BASE_HEIGHT, valid_num_coins))
 
         self.log.info("  - snapshot file with alternated but parsable UTXO data results in different hash")
         cases = [
@@ -148,9 +150,9 @@ class AssumeutxoTest(BitcoinTestFramework):
             [b"\xff" * 32, 0, None, "Bad snapshot - txids are not in key order"],  # wrong outpoint hash
             [(2).to_bytes(1, "little"), 32, None, "Bad snapshot data after deserializing 2 coins."],  # wrong txid coins count
             [b"\xfd\xff\xff", 32, None, "Mismatch in coins count in snapshot metadata and actual snapshot data"],  # txid coins count exceeds coins left
-            [b"\x01", 33, "0b0e96fd9a556157a68d9e6fe6e2c7562169c730347565ce0725032f824bea34", None],  # wrong outpoint index
-            [b"\x83", 34, "52084c732f760fbcfb804d854815a9145111e93d7c7f3f7bfcb0ade1ea4f6b99", None],  # wrong coin code VARINT
-            [b"\x80", 34, "c1a1308fcf04cbb14fc777467eb5e98e77a921b66eac4ad47877d0b6ed7b15b1", None],  # another wrong coin code
+            [b"\x01", 33, "2247adb44456b08dbec376c843d3d87b070577e51a96f1644146e150248029a5", None],  # wrong outpoint index
+            [b"\x83", 34, "6dbcfc35c8d2b15fb886cee1c9a20e85d16cf3b57820dffcef41edcd10dc1645", None],  # wrong coin code VARINT
+            [b"\x80", 34, "c6394bf6ff0e971cc247d0de30f576e9bce2745cc9e0a6f717ae7597d8f346e4", None],  # another wrong coin code
             [b"\x84\x58", 34, None, "Bad snapshot data after deserializing 0 coins"],  # wrong coin case with height 364 and coinbase 0
             [
                 # compressed txout value + scriptpubkey
@@ -169,7 +171,7 @@ class AssumeutxoTest(BitcoinTestFramework):
                 f.write(content)
                 f.write(valid_snapshot_contents[(5 + 2 + 4 + 32 + 8 + offset + len(content)):])
 
-            msg = custom_message if custom_message is not None else f"Bad snapshot content hash: expected 106b2c56233e378a824cf0d5ff2be42ed32c72f1605c9be288d00942908a40ac, got {wrong_hash}."
+            msg = custom_message if custom_message is not None else f"Bad snapshot content hash: expected 65ec03c52198efc1f82ad56d0c8a140e2d6812410b4e03847fc98d426a0fed69, got {wrong_hash}."
             expected_error(msg)
 
     def test_headers_not_synced(self, valid_snapshot_path):
@@ -476,6 +478,9 @@ class AssumeutxoTest(BitcoinTestFramework):
             assert_equal(
                 output['txoutset_hash'],
                 "106b2c56233e378a824cf0d5ff2be42ed32c72f1605c9be288d00942908a40ac")
+            assert_equal(
+                output['hash_serialized_4'],
+                "65ec03c52198efc1f82ad56d0c8a140e2d6812410b4e03847fc98d426a0fed69")
             assert_equal(output["nchaintx"], blocks[SNAPSHOT_BASE_HEIGHT].chain_tx)
 
         check_dump_output(dump_output)
@@ -957,7 +962,7 @@ class AssumeutxoTest(BitcoinTestFramework):
         assert_equal(info["blocks"], SNAPSHOT_BASE_HEIGHT)
         assert_equal(info["headers"], SNAPSHOT_BASE_HEIGHT)
         assert_equal(info["bestblockhash"], headers_base)
-        assert_equal(loaded.gettxoutsetinfo()["hash_serialized_3"], utxo_dump["txoutset_hash"])
+        assert_equal(loaded.gettxoutsetinfo(hash_type="hash_serialized_4")["hash_serialized_4"], utxo_dump["hash_serialized_4"])
         # One chainstate, the node's own: the load did not make a second one.
         assert_equal(len(loaded.getchainstates()["chainstates"]), 1)
         self.stop_node(3)
@@ -983,7 +988,7 @@ class AssumeutxoTest(BitcoinTestFramework):
         assert_equal(chain_tips[0]["status"], "active")
         # The coins are the set the entry commits to: the hash the dump reported
         # for this height is the hash the loaded chainstate has to have.
-        assert_equal(loaded.gettxoutsetinfo()["hash_serialized_3"], utxo_dump["txoutset_hash"])
+        assert_equal(loaded.gettxoutsetinfo(hash_type="hash_serialized_4")["hash_serialized_4"], utxo_dump["hash_serialized_4"])
 
         self.log.info("Checking a UTXO set file for another height is refused and changes nothing")
         self.stop_node(3)

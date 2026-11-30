@@ -154,9 +154,9 @@ void CheckHeadersCommitments(const CChain& chain, const BlockManager& blockman, 
         builder.Append(*chain[height]);
         while (next < entries.size() && entries[next].height == height) {
             const Chunk commitment{builder.Root()};
-            if (commitment.hash != entries[next].hash_headers) {
+            if (commitment.hash != entries[next].mmr_hash_headers) {
                 LogWarning("[assumeutxo] header commitment for height %d does not match: chainparams has %s, computed %s",
-                           entries[next].height, entries[next].hash_headers.ToString(), commitment.hash.ToString());
+                           entries[next].height, entries[next].mmr_hash_headers.ToString(), commitment.hash.ToString());
             }
             if (commitment.tx_count != entries[next].m_chain_tx_count) {
                 LogWarning("[assumeutxo] transaction count at height %d does not match: chainparams has %d, computed %d",

@@ -296,8 +296,8 @@ static int TxoutSetSummary(const std::vector<std::string>& args, std::string& st
         DataStream group{};
         SnapshotBatchesByTxid(hash_queue, [&](std::span<const SnapshotItem*> items) {
             // The commitment is taken over the file's own bytes, so the group is
-            // folded before the stream hash's sort reorders it.
-            FoldSnapshotGroup(leaves, group, items);
+            // hashed before the stream hash's sort reorders it.
+            HashSnapshotGroup(leaves, group, items);
             HashCoinStatsGroup(hasher, element, items);
         });
         hash_serialized_3 = hasher.GetHash();

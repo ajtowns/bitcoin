@@ -25,6 +25,7 @@ class BlockManager;
 namespace kernel {
 enum class CoinStatsHashType {
     HASH_SERIALIZED,
+    MMR,
     MUHASH,
     NONE,
 };

@@ -34,12 +34,18 @@ struct AssumeutxoHash : public BaseHash<uint256> {
 struct AssumeutxoData {
     int height;
 
-    //! The commitment to the UTXO set's coins: the merkle mountain range over
-    //! 64 KiB leaves of their serialized bytes, hash_serialized_4 to the RPC. A
-    //! node computes it from its own UTXO set, a snapshot's coins are checked
-    //! against it when they are loaded, and `bitcoin-util txoutsetsummary`
-    //! reports it for a file.
+    //! hash_serialized_3 of the UTXO set at the base height. Background
+    //! validation compares against this; the commitment to the same set is
+    //! mmr_hash_utxo.
     AssumeutxoHash hash_serialized;
+
+    //! The commitment to the UTXO set's coins: the merkle mountain range over
+    //! 64 KiB leaves of their serialized bytes, the type gettxoutsetinfo calls
+    //! hash_serialized_4. A snapshot's coins are checked against it as they are
+    //! read, and `bitcoin-util txoutsetsummary` reports it for a file. Zero where
+    //! it has not been computed for a chain yet, which the loader logs when it
+    //! folds a file for that chain.
+    AssumeutxoHash mmr_hash_utxo;
 
     //! Used to populate the m_chain_tx_count value, which is used during BlockManager::LoadBlockIndex().
     //!
@@ -56,7 +62,7 @@ struct AssumeutxoData {
     //! node that holds the chain logs the value it computes, which is where
     //! these come from; it is zero where that has not been done for a chain yet,
     //! which the same log reports.
-    uint256 hash_headers;
+    uint256 mmr_hash_headers;
 
     //! How many coins the UTXO set at the base height holds, which is the one
     //! field of a snapshot file's 51-byte header that is not a constant, the

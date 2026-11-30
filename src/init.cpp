@@ -1507,7 +1507,7 @@ static ChainstateLoadResult InitAndLoadChainstate(
         // An entry with no header commitment is one no header file can be held
         // against, and the transaction counts the file carries are what the
         // commitment is for.
-        if (snapshot->hash_headers.IsNull()) {
+        if (snapshot->mmr_hash_headers.IsNull()) {
             return {ChainstateLoadStatus::FAILURE_FATAL,
                     Untranslated(strprintf("-assumeutxo: the snapshot at height %d has no header commitment, so a header file cannot be checked against it",
                                            snapshot->height))};

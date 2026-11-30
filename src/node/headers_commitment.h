@@ -104,7 +104,7 @@ private:
 
 /** Write the records for genesis..base to `file`, in the chunks their
  *  commitment is taken over, and return that commitment: the file holds what
- *  `hash_headers` is a hash of, so a reader that folds its chunks can compare
+ *  `mmr_hash_headers` is a hash of, so a reader that folds its chunks can compare
  *  the result against the chainparams entry. The last chunk holds fewer records
  *  than COMMITMENT_CHUNK_RECORDS unless the count divides. */
 Chunk WriteHeaders(AutoFile& file, const CBlockIndex& base) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

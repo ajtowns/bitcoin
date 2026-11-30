@@ -274,7 +274,7 @@ inline uint256 SnapshotLeafHash(std::span<const unsigned char> leaf)
     return ss.GetSHA256();
 }
 
-/** The commitment a snapshot's coin stream folds to: the merkle mountain range
+/** The commitment a snapshot's coin stream hashes to: the merkle mountain range
  *  over its leaves. The stream is the file's coins, without its 51-byte header
  *  — header fields come from chainparams or are constants, so there is nothing
  *  there that needs committing to, and a node can take this value off its own
@@ -370,7 +370,7 @@ inline void HashCoinStatsGroup(HashWriter& hasher, DataStream& element, std::spa
  *  itself. The framing must stay identical to the file's writer
  *  (rpc/blockchain.cpp's `write_coins_to_file`), since the leaves are the
  *  file's own bytes. */
-inline void FoldSnapshotGroup(SnapshotLeaves& leaves, DataStream& group, std::span<const SnapshotItem*> items)
+inline void HashSnapshotGroup(SnapshotLeaves& leaves, DataStream& group, std::span<const SnapshotItem*> items)
 {
     group.clear();
     group << items.front()->outpoint.hash;
@@ -394,6 +394,16 @@ inline void HashSnapshotBatches(SnapshotQueue& queue, uint256& out)
         HashCoinStatsGroup(hasher, element, items);
     });
     out = hasher.GetHash();
+}
+
+/** The commitment a chainparams entry holds for the set: the merkle mountain
+ *  range over 64 KiB leaves of the file's coins, in file order. */
+inline void HashSnapshotBatches(SnapshotQueue& queue, SnapshotLeaves& leaves)
+{
+    DataStream group{};
+    SnapshotBatchesByTxid(queue, [&](std::span<const SnapshotItem*> items) {
+        HashSnapshotGroup(leaves, group, items);
+    });
 }
 
 /** The muhash of the coins in `queue`, added to `accumulator`. MuHash

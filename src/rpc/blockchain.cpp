@@ -1003,6 +1003,8 @@ CoinStatsHashType ParseHashType(std::string_view hash_type_input)
 {
     if (hash_type_input == "hash_serialized_3") {
         return CoinStatsHashType::HASH_SERIALIZED;
+    } else if (hash_type_input == "hash_serialized_4") {
+        return CoinStatsHashType::MMR;
     } else if (hash_type_input == "muhash") {
         return CoinStatsHashType::MUHASH;
     } else if (hash_type_input == "none") {
@@ -1049,7 +1051,7 @@ static RPCMethod gettxoutsetinfo()
         "Returns statistics about the unspent transaction output set.\n"
                 "Note this call may take some time if you are not using coinstatsindex.\n",
                 {
-                    {"hash_type", RPCArg::Type::STR, RPCArg::Default{"hash_serialized_3"}, "Which UTXO set hash should be calculated. Options: 'hash_serialized_3' (the legacy algorithm), 'muhash', 'none'."},
+                    {"hash_type", RPCArg::Type::STR, RPCArg::Default{"hash_serialized_3"}, "Which UTXO set hash should be calculated. Options: 'hash_serialized_3' (the legacy algorithm), 'hash_serialized_4' (the commitment the assumeutxo entries hold), 'muhash', 'none'."},
                     {"hash_or_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"the current best block"}, "The block hash or height of the target height (only available with coinstatsindex).",
                      RPCArgOptions{
                          .skip_type_check = true,
@@ -1065,6 +1067,7 @@ static RPCMethod gettxoutsetinfo()
                         {RPCResult::Type::NUM, "txouts", "The number of unspent transaction outputs"},
                         {RPCResult::Type::NUM, "bogosize", "Database-independent, meaningless metric indicating the UTXO set size"},
                         {RPCResult::Type::STR_HEX, "hash_serialized_3", /*optional=*/true, "The serialized hash (only present if 'hash_serialized_3' hash_type is chosen)"},
+                        {RPCResult::Type::STR_HEX, "hash_serialized_4", /*optional=*/true, "The serialized hash (only present if 'hash_serialized_4' hash_type is chosen)"},
                         {RPCResult::Type::STR_HEX, "muhash", /*optional=*/true, "The serialized hash (only present if 'muhash' hash_type is chosen)"},
                         {RPCResult::Type::NUM, "transactions", /*optional=*/true, "The number of transactions with unspent outputs (not available when coinstatsindex is used)"},
                         {RPCResult::Type::NUM, "disk_size", /*optional=*/true, "The estimated size of the chainstate on disk (not available when coinstatsindex is used)"},
@@ -1118,8 +1121,8 @@ static RPCMethod gettxoutsetinfo()
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Querying specific block heights requires coinstatsindex");
         }
 
-        if (hash_type == CoinStatsHashType::HASH_SERIALIZED) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "hash_serialized_3 hash type cannot be queried for a specific block");
+        if (hash_type == CoinStatsHashType::HASH_SERIALIZED || hash_type == CoinStatsHashType::MMR) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("%s hash type cannot be queried for a specific block", self.Arg<std::string_view>("hash_type")));
         }
 
         if (!index_requested) {
@@ -1149,6 +1152,9 @@ static RPCMethod gettxoutsetinfo()
         ret.pushKV("bogosize", stats.nBogoSize);
         if (hash_type == CoinStatsHashType::HASH_SERIALIZED) {
             ret.pushKV("hash_serialized_3", stats.hashSerialized.GetHex());
+        }
+        if (hash_type == CoinStatsHashType::MMR) {
+            ret.pushKV("hash_serialized_4", stats.hashSerialized.GetHex());
         }
         if (hash_type == CoinStatsHashType::MUHASH) {
             ret.pushKV("muhash", stats.hashSerialized.GetHex());
@@ -3108,7 +3114,7 @@ static RPCMethod dumptxoutset()
                         "Height or hash of the block to roll back to before creating the snapshot. Note: The further this number is from the tip, the longer this process will take. Consider setting a higher -rpcclienttimeout value in this case.",
                     RPCArgOptions{.skip_type_check = true, .type_str = {"", "string or numeric"}}},
                     {"in_memory", RPCArg::Type::BOOL, RPCArg::Default{false}, "If true, the temporary UTXO-set database used during rollback is kept entirely in memory. This can significantly speed up the process but requires sufficient free RAM (over 10 GB on mainnet)."},
-                    {"headers_path", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Path to a file to write the header records to as well: the chain's headers from genesis to the block the snapshot is based on, in the chunks their commitment is taken over, so that the file folds to the hash_headers of the chainparams entry for that height. If relative, will be prefixed by datadir."},
+                    {"headers_path", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Path to a file to write the header records to as well: the chain's headers from genesis to the block the snapshot is based on, in the chunks their commitment is taken over, so that the file folds to the mmr_hash_headers of the chainparams entry for that height. If relative, will be prefixed by datadir."},
                     {"headers_only", RPCArg::Type::BOOL, RPCArg::Default{false}, "Write the header file and no UTXO set. Requires headers_path, and path must be omitted."},
                 },
             },
@@ -3121,8 +3127,9 @@ static RPCMethod dumptxoutset()
                     {RPCResult::Type::NUM, "base_height", "the height of the base of the snapshot"},
                     {RPCResult::Type::STR, "path", /*optional=*/true, "the absolute path that the snapshot was written to"},
                     {RPCResult::Type::STR_HEX, "txoutset_hash", /*optional=*/true, "the hash of the UTXO set contents"},
+                    {RPCResult::Type::STR_HEX, "hash_serialized_4", /*optional=*/true, "The commitment the UTXO set hashes to, which the assumeutxo entry for this height holds as mmr_hash_utxo"},
                     {RPCResult::Type::STR, "headers_path", /*optional=*/true, "the absolute path that the header records were written to"},
-                    {RPCResult::Type::STR_HEX, "headers_hash", /*optional=*/true, "the commitment the header records fold to, which the chainparams entry for that height holds as hash_headers"},
+                    {RPCResult::Type::STR_HEX, "headers_hash", /*optional=*/true, "the commitment the header records fold to, which the chainparams entry for that height holds as mmr_hash_headers"},
                     {RPCResult::Type::NUM, "nchaintx", "the number of transactions in the chain up to and including the base block"},
                 }
         },
@@ -3507,14 +3514,25 @@ UniValue WriteUTXOSnapshot(
     // (key.hash) and when we have them all (key.hash != last_hash) we write
     // them to file using the below lambda function.
     // See also https://github.com/bitcoin/bitcoin/issues/25675
+    // The commitment the entry holds for this set is over the file's own coins,
+    // so it is hashed from the bytes as they are written, not from the header's
+    // 51 bytes or from a second pass.
+    SnapshotLeaves leaves{};
+    DataStream group{};
     auto write_coins_to_file = [&](AutoFile& afile, const Txid& last_hash, const std::vector<std::pair<uint32_t, Coin>>& coins, size_t& written_coins_count) {
         afile << last_hash;
         WriteCompactSize(afile, coins.size());
+        group.clear();
+        group << last_hash;
+        WriteCompactSize(group, coins.size());
         for (const auto& [n, coin] : coins) {
             WriteCompactSize(afile, n);
             afile << coin;
+            WriteCompactSize(group, n);
+            group << coin;
             ++written_coins_count;
         }
+        leaves.Write(MakeUCharSpan(group));
     };
 
     pcursor->GetKey(key);
@@ -3550,6 +3568,7 @@ UniValue WriteUTXOSnapshot(
     result.pushKV("base_height", tip->nHeight);
     result.pushKV("path", path.utf8string());
     result.pushKV("txoutset_hash", maybe_stats->hashSerialized.ToString());
+    result.pushKV("hash_serialized_4", leaves.Root().GetHex());
     result.pushKV("nchaintx", tip->m_chain_tx_count);
     return result;
 }
@@ -3605,7 +3624,7 @@ static RPCMethod loadtxoutset()
             {"headers_path",
                 RPCArg::Type::STR,
                 RPCArg::Optional::OMITTED,
-                "path to the header chain file, for a node started with -assumeutxo: the chain's headers from genesis to the block the snapshot is based on, in the chunks their commitment is taken over, so the file folds to the hash_headers of that entry. If relative, will be prefixed by datadir."},
+                "path to the header chain file, for a node started with -assumeutxo: the chain's headers from genesis to the block the snapshot is based on, in the chunks their commitment is taken over, so the file folds to the mmr_hash_headers of that entry. If relative, will be prefixed by datadir."},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",

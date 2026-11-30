@@ -5125,10 +5125,10 @@ util::Result<void> ChainstateManager::LoadAssumeutxoFromFiles(const fs::path& he
                                                   fs::PathToString(headers_path), file->base_blockhash.ToString(), file->height,
                                                   au_data.height, au_data.blockhash.ToString()))};
     }
-    if (file->commitment.hash != au_data.hash_headers) {
+    if (file->commitment.hash != au_data.mmr_hash_headers) {
         return util::Error{Untranslated(strprintf("%s is not the chain committed to at height %d: the file folds to %s, where chainparams has %s",
                                                   fs::PathToString(headers_path), au_data.height,
-                                                  file->commitment.hash.ToString(), au_data.hash_headers.ToString()))};
+                                                  file->commitment.hash.ToString(), au_data.mmr_hash_headers.ToString()))};
     }
     if (file->commitment.tx_count != au_data.m_chain_tx_count) {
         return util::Error{Untranslated(strprintf("%s holds %d transactions to height %d, where chainparams has %d",
